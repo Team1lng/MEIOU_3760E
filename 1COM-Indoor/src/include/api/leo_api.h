@@ -167,6 +167,14 @@ void monitor_switch(void);
 void monitor_close(void);
 void monitor_close_1(void);
 MONITOR_CH monitor_channel_get(void);
+/* UI exit requests teardown; only the worker waits for SDK and file I/O. */
+bool monitor_close_async(MONITOR_CH channel);
+bool monitor_shutdown_busy(void);
+void monitor_shutdown_poll(void);
+/* Start the persistent teardown worker once at boot. */
+void monitor_shutdown_worker_init(void);
+void monitor_shutdown_cancel_audio(void);
+void monitor_shutdown_resume_audio(void);
 
 bool audio_talk_open(audio_talk_ctrl ctrl);
 bool audio_talk_close(bool all_close);
@@ -180,6 +188,12 @@ bool record_video_start(char mode, char audio_from, MONITOR_CH video_channel);
 
 bool record_video_stop(char audio_flag);
 
+/* Input capacities shared by the browsing decoder and its playback feeder. */
+enum {
+	MEDIA_MJPEG_STREAM_BYTES = 307200,
+	MEDIA_H264_STREAM_BYTES = 4 * 1024 * 1024
+};
+
 bool media_thumb_device_open(int width, int height);
 
 bool media_thumb_device_close(void);
@@ -189,6 +203,11 @@ bool media_thumb_load(int x, int y, int w, int h, const char *file_path);
 bool video_play_open(const char *file);
 
 bool video_play_stop(void);
+
+enum video_play_update {
+	VIDEO_PLAY_NO_UPDATE, VIDEO_PLAY_FIRST_FRAME, VIDEO_PLAY_UNAVAILABLE, VIDEO_PLAY_INVALID_FILE
+};
+enum video_play_update video_play_take_update(void);
 
 bool video_play_pause(void);
 

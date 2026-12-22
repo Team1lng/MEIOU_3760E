@@ -1,4 +1,3 @@
-
 #!/bin/bash
 # 脚本用途：根据 config.mk 的配置，组装根文件系统、驱动、脚本并生成烧录镜像。
 # 使用方式：./make_image.sh <SAT_OS_CHECK> <OS_VERSION>
@@ -6,15 +5,17 @@
 #   SAT_OS_CHECK - 用于在 rootfs/app/data 中创建标识文件（例如区分 SAT 系统）
 #   OS_VERSION   - 可选的系统版本标识（当前脚本中主要从 config.mk 读取实际配置）
 
+set -e
+sdk_root=$(pwd)
 SAT_OS_CHECK=$1
 OS_VERSION=$2
 echo "SAT_OS_CHECK: $SAT_OS_CHECK"
 echo "OS_VERSION: $OS_VERSION"
 
 # 设置常用目录变量（基于当前工作目录）
-image_install_dir=`pwd`/image/
-platform_dir=`pwd`/platform/
-upgrade_dir=`pwd`/upgrade/platform/
+image_install_dir="$sdk_root/image"
+platform_dir="$sdk_root/platform"
+upgrade_dir="$sdk_root/upgrade/platform"
 
 # 从 config.mk 中读取配置信息的函数（FLASH_TYPE, SCREEN_TYPE, BOARD_TYPE, CHIP_TYPE, WIFI_TYPE）
 get_config_info()
@@ -205,7 +206,7 @@ install_platform()
     rootfs_dir=`pwd`/rootfs/rootfs
     lib_install_dir=$rootfs_dir/usr/lib
     sample_install_dir=$rootfs_dir/usr/bin
-    cp -rf $platform_dir/lib/*.so $lib_install_dir
+    cp -rf "$platform_dir"/lib/*.so "$lib_install_dir"
     cd platform/sample
     # 如果需要可以在此构建 sample 并安装
     #make 
@@ -290,7 +291,11 @@ process_wifi_scripts()
     if test $WIFI_TYPE = "NO_WIFI" ; then
         true
     elif test $WIFI_TYPE = "rtl8188ftv" ; then
-        cp scripts/wifi/rtl8188.sh rootfs/usr/sbin/wifi_driver.sh
+        install -m 755 scripts/wifi/rtl8188.sh rootfs/usr/sbin/wifi_driver.sh
+        # Keep APP-only recovery and older APP callers on the same runtime.
+        mkdir -p rootfs/app/app
+        install -m 755 scripts/wifi/rtl8188.sh rootfs/app/app/rtl8188.sh
+        install -m 755 scripts/wifi/hi3881_reload.sh rootfs/app/app/hi3881_reload.sh
         cp -rf ./wifi/* rootfs/
     elif test $WIFI_TYPE = "rtl8189ftv" ; then
         cp scripts/wifi/rtl8189.sh rootfs/usr/sbin/wifi_driver.sh
@@ -353,7 +358,28 @@ install_scripts()
 
 }
 
-# 制作烧录镜像：根据 FLASH_TYPE 选择 jffs2/squashfs 或 yaffs2，并生成镜像文件放 image_install_dir
+# Build the USR tools in a fresh directory before generating the filesystems.
+install_runtime_tools()
+(
+    build_dir=$(mktemp -d)
+    trap 'rm -rf "$build_dir"' EXIT
+
+    make -C ../upgrade/meiou OUTPUT="$build_dir/meiou-upgrade"
+    install -m 755 "$build_dir/meiou-upgrade" rootfs/usr/sbin/meiou-upgrade
+
+    case "$OS_VERSION:$CHIP_TYPE:$FLASH_TYPE:$SCREEN_TYPE" in
+        :AK3760E:NOR:MIPI|Meiou:AK3760E:NOR:MIPI)
+            make -C ../tools/boot-logo OUTPUT="$build_dir/meiou-boot-logo"
+            install -m 755 "$build_dir/meiou-boot-logo" rootfs/usr/sbin/meiou-boot-logo
+            ;;
+        *)
+            # A previous MEIOU build may have populated the same staging tree.
+            rm -f rootfs/usr/sbin/meiou-boot-logo
+            ;;
+    esac
+)
+
+# 制作烧录镜像，NOR 文件系统生成齐全后统一分发
 make_image()
 {
     # 清理并创建必要的数据目录与标识文件
@@ -366,16 +392,10 @@ make_image()
         ./create_jffs2fs.sh
         ./create_squashfs.sh
 
-        # 将制作好的镜像文件复制到 image_install_dir
-        cp -rf usr.sqsh4 $image_install_dir
-        cp -rf config.jffs2 $image_install_dir
-        cp -rf root.sqsh4 $image_install_dir
-        cp -rf app.sqsh4 $image_install_dir
-        cp -rf data.jffs2 $image_install_dir
     elif test $FLASH_TYPE = "NAND" ; then
         # 针对 NAND flash：生成 yaffs2 镜像
         ./create_yaffs2fs.sh
-        cp -rf *.yaffs2 $image_install_dir
+        cp -rf *.yaffs2 "$image_install_dir"
     fi
 
 }
@@ -383,14 +403,24 @@ make_image()
 # 将生成的镜像复制到 upgrade/platform 目录，供升级或烧录工具使用
 copy_image()
 {
-    # 将制作好的烧录镜像放到 upgrade/platform 下
-    cp -rf $image_install_dir/* $upgrade_dir
+    if [ "$FLASH_TYPE" = NOR ]; then
+        python3 "$sdk_root/tools/publish_filesystems.py" "$sdk_root"
+    fi
+    # Keep the SDK's other image inputs available to the upgrade packer.
+    for payload in "$image_install_dir"/*; do
+        if [ -f "$payload" ] && cmp -s "$payload" "$upgrade_dir/${payload##*/}"; then
+            continue
+        fi
+        cp -rf "$payload" "$upgrade_dir"
+    done
 }
 
 
 
 # 执行流程：读取配置 -> 进入 rootfs -> （可解压） -> 安装平台库 -> 构建示例 -> 安装驱动与脚本 -> 生成镜像 -> 复制镜像
 get_config_info
+exec 9<"$upgrade_dir"
+flock -x 9
 
 cd rootfs
 
@@ -407,6 +437,8 @@ cd rootfs
 install_driver
 
 install_scripts
+
+install_runtime_tools
 
 make_image
 

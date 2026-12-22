@@ -1,85 +1,101 @@
-/*
- * @Author: error: error: git config user.name & please set dead value or install git && error: git config user.email & please set dead value or install git & please set dead value or install git
- * @Date: 2024-06-27 15:30:04
- * @LastEditors: error: error: git config user.name & please set dead value or install git && error: git config user.email & please set dead value or install git & please set dead value or install git
- * @LastEditTime: 2024-09-23 08:31:33
- * @FilePath: /uboot/common/custom/upgrade_file_load.c
- * @Description: 这是默认设置,请设置`customMade`, 打开koroFileHeader查看配置 进行设置: https://github.com/OBKoro1/koro1FileHeader/wiki/%E9%85%8D%E7%BD%AE
- */
+/* SPDX-License-Identifier: GPL-2.0+ */
+#include <common.h>
 #include <fs.h>
 #include <fat.h>
-#include <common.h>
-#define UPGRADE_BASE_ADDR "0x80008000"
+#include <libfdt.h>
+#include <factory_upgrade.h>
+
+DECLARE_GLOBAL_DATA_PTR;
+
 #define DEFAULT_UPGRADE_DEVICE "spi"
 #define TFTP_SERVER_CONFIG "tftpboot.conf"
-#define UPGRADE_DEFAULT_NAME "SAT_ANYKA.IMG"
-#define UPGRADE_NAME (getenv("bootfile") ? getenv("bootfile") : UPGRADE_DEFAULT_NAME)
 
 int do_tftpb(cmd_tbl_t *cmdtp, int flag, int argc, char *const argv[]);
 
-static void fat32_file_load_memory(char *dev, char *part, char *addr, int size)
+static int load_address(const char *text, ulong *addr)
 {
-    char hex_str[32] = {0};
-    sprintf(hex_str, "0x%x", size);
+	ulong value = 0;
+	int digit;
 
-    char *arg[7] = {0};
-    arg[1] = dev;
-    arg[2] = part;
-    arg[3] = addr;
-    arg[4] = UPGRADE_NAME;
-    arg[5] = hex_str;
-    if (do_load(NULL, 0, sizeof(arg) / sizeof(char *), arg, FS_TYPE_FAT))
-    {
-        printf("\033[33m [%s]:[%d],do_load %s fail\033[0m\n", __func__, __LINE__, arg[0]);
-    }
+	if (!text)
+		return -1;
+	if (text[0] == '0' && (text[1] == 'x' || text[1] == 'X'))
+		text += 2;
+	if (!*text)
+		return -1;
+	for (; *text; ++text) {
+		if (*text >= '0' && *text <= '9')
+			digit = *text - '0';
+		else if (*text >= 'a' && *text <= 'f')
+			digit = *text - 'a' + 10;
+		else if (*text >= 'A' && *text <= 'F')
+			digit = *text - 'A' + 10;
+		else
+			return -1;
+		if (value > (0xffffffffUL >> 4))
+			return -1;
+		value = (value << 4) | digit;
+	}
+	*addr = value;
+	return 0;
 }
 
-static loff_t fat32_file_size(char *dev, char *part)
+static int overlaps(ulong a, ulong alen, ulong b, ulong blen)
 {
-    if (fs_set_blk_dev(dev, part, FS_TYPE_FAT))
-        return -1;
-    int ret;
-    ret = fat_read_file(UPGRADE_NAME, NULL, 0, 0);
-    if (ret == -1)
-    {
-        printf("** Unable to read upgrade file %s **\n", UPGRADE_NAME);
-        return -1;
-    }
-    printf("[%s]Get %s file size:%d\n", __func__, UPGRADE_NAME, ret);
-    return ret;
+	return a >= b ? a - b < blen : b - a < alen;
 }
 
-loff_t fat32_upgrade_check(char **dev, char **part, char **file_name)
+/* Protect relocated U-Boot, heap/stack and the device tree in use by the board. */
+int factory_ram_available(ulong addr, ulong len)
 {
-    loff_t size = -1;
-    int dev_index = 0;
-    char *dev_part[][2] = {{DEFAULT_UPGRADE_DEVICE, "0:0"}, {"mmc", "0"}};
-    for (dev_index = 0; dev_index < sizeof(dev_part) / sizeof(dev_part[0]); dev_index++)
-    {
-        if ((size = fat32_file_size(dev_part[dev_index][0], dev_part[dev_index][1])) >= 0)
-        {
-            break;
-        }
-    }
+	ulong base = CONFIG_SYS_SDRAM_BASE, usable;
+	ulong fdt = (ulong)gd->fdt_blob, fdt_size;
 
-    if (size <= 0)
-        return -1;
+	if (!len || gd->ram_size <= CONFIG_SYS_SDRAM_PROTECT_SIZE ||
+	    gd->ram_size > ~0UL - base)
+		return 0;
+	usable = gd->ram_size - CONFIG_SYS_SDRAM_PROTECT_SIZE;
+	if (gd->start_addr_sp < base || gd->start_addr_sp - base < CONFIG_STACKSIZE)
+		return 0;
+	if (gd->start_addr_sp - base - CONFIG_STACKSIZE < usable)
+		usable = gd->start_addr_sp - base - CONFIG_STACKSIZE;
+	if (addr < base || addr - base >= usable || len > usable - (addr - base))
+		return 0;
+	if (!fdt || addr + len <= fdt)
+		return 1;
+	if (fdt < base || fdt - base > gd->ram_size - sizeof(struct fdt_header) ||
+	    fdt_check_header(gd->fdt_blob))
+		return 0;
+	fdt_size = fdt_totalsize(gd->fdt_blob);
+	return fdt_size >= sizeof(struct fdt_header) && fdt_size <= gd->ram_size - (fdt - base) &&
+	       !overlaps(addr, len, fdt, fdt_size);
+}
 
-    char *loadaddr = getenv("loadaddr");
-    if (!loadaddr)
-        return -1;
+long factory_load_image(const char *name, const char *address, const unsigned char **data)
+{
+	long size;
+	ulong addr;
 
-    *file_name = UPGRADE_NAME;
-    *dev = dev_part[dev_index][0];
-    *part = dev_part[dev_index][1];
-
-    char cmd[128] = {0};
-    sprintf(cmd, "mw.b %s 0x0 0x%llx", loadaddr, size + 1);
-    run_command(cmd, 0);
-
-    fat32_file_load_memory(dev_part[dev_index][0], dev_part[dev_index][1], loadaddr, size);
-
-    return size;
+	*data = NULL;
+	if (fs_set_blk_dev("mmc", "0", FS_TYPE_FAT))
+		return 0;
+	size = fat_file_size(name);
+	if (size < 0)
+		return 0;
+	if (!size || load_address(address, &addr) ||
+	    !factory_ram_available(addr, size) ||
+	    overlaps(addr, size, gd->fb_base, FACTORY_FB_BYTES)) {
+		puts("SD upgrade: file does not fit the load window\n");
+		return -1;
+	}
+	/* The SDK fs_read() checks the byte count and closes the selected device. */
+	if (fs_read(name, addr, 0, size) != size ||
+	    fs_set_blk_dev("mmc", "0", FS_TYPE_FAT) || fat_file_size(name) != size) {
+		puts("SD upgrade: incomplete file read\n");
+		return -1;
+	}
+	*data = (const unsigned char *)addr;
+	return size;
 }
 
 static int get_conf_info(char *headr, const char *dest, char *info)

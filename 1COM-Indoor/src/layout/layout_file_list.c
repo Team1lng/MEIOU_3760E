@@ -1,13 +1,13 @@
 #include "layout_define.h"
 #include "leo_api.h"
 #include "tcp_network_cmd.h"
+#include <errno.h>
 
 static media_type rec_file_type = FILE_TYPE_SD_CALL;
 static char *cur_record_path = SD_CALL_PATH;
 static enum delete_flag record_delete_type = DELETE_ALL_CALL;
-static media_info *record_info = NULL;
 static int record_total;
-static int select_index = 1;
+static int select_index = -1;
 static bool is_data_list_move = false;
 static lv_obj_t *data_list = NULL;
 static int roll_length = 0;
@@ -19,23 +19,219 @@ static int roll_length = 0;
 #define LIST_ONCE_DISPLAY_MAX 10																																// 列表一次显示最多
 #define LIST_HEIGHT (LIST_BTN_HEIGHT * LIST_ONCE_DISPLAY_MAX)																									// 列表高度
 #define ROLL_LENGTH_MAX (LIST_PAD_VER_SIZE * 2 + LIST_BTN_HEIGHT * (LIST_DISPLAY_MAX - LIST_ONCE_DISPLAY_MAX) + (LIST_BTN_PAD_VER_SIZE * 2) * LIST_DISPLAY_MAX) // 最大滚动长度（滚到底部）
-#define LIST_CURR_PAGE (select_index / LIST_DISPLAY_MAX)
+#define LIST_CURR_PAGE (page_offset / LIST_DISPLAY_MAX)
 #define LIST_NEXT_PAGE (LIST_CURR_PAGE + 1)										  // 下一页
 #define LIST_PREV_PAGE (LIST_CURR_PAGE > 0 ? LIST_CURR_PAGE - 1 : LIST_CURR_PAGE) // 上一页
 
 static void file_background_display(void);
 static void data_list_display_init(void);
+static int file_list_flush(void);
+
+/* These copies belong to the displayed page, independent of index cache eviction. */
+static media_record_snapshot record_page[LIST_DISPLAY_MAX];
+static media_record_snapshot selected_record;
+static bool selected_record_valid;
+static int page_offset;
+static int page_count;
+static lv_obj_t *record_prompt_window;
+static btn_data record_prompt_button;
+static bool record_prompt_returns_to_list;
 
 extern lv_obj_t *list_window_btn_create(lv_obj_t *parent, int x, int y, int w, int h, btn_data *btn_pdata, const void *img_src1, const void *img_src2, char *string);
 
-void record_info_set(media_info *info)
+static int record_page_load(void)
 {
-	record_info = info;
+	int offset = select_index < 0 ? 0 : select_index / LIST_DISPLAY_MAX * LIST_DISPLAY_MAX;
+	page_count = 0;
+	selected_record_valid = false;
+	/* A deletion may shrink the last page while it is being refreshed. */
+	for (int attempt = 0; attempt < 3; ++attempt)
+	{
+		int total;
+		int count = media_record_page(rec_file_type, offset, LIST_DISPLAY_MAX, record_page, &total);
+		if (count < 0)
+		{
+			record_total = 0;
+			select_index = -1;
+			page_offset = 0;
+			return count;
+		}
+		record_total = total;
+		if (total == 0)
+		{
+			select_index = -1;
+			page_offset = 0;
+			return 0;
+		}
+		if (offset >= total)
+		{
+			select_index = total - 1;
+			offset = select_index / LIST_DISPLAY_MAX * LIST_DISPLAY_MAX;
+			continue;
+		}
+		page_offset = offset;
+		page_count = count;
+		if (select_index < offset)
+			select_index = offset;
+		if (select_index >= total)
+			select_index = total - 1;
+		return count;
+	}
+	record_total = 0;
+	select_index = -1;
+	page_offset = 0;
+	return -ESTALE;
 }
 
-media_info *record_info_get(void)
+static int record_page_select(int row)
 {
-	return record_info;
+	selected_record_valid = false;
+	if (row < 0 || row >= page_count)
+		return -ENOENT;
+	media_record_snapshot copy;
+	int result = media_record_validate(&record_page[row], &copy);
+	if (result)
+		return result;
+	selected_record = copy;
+	selected_record_valid = true;
+	select_index = page_offset + row;
+	return 0;
+}
+
+int record_selected_get(media_record_snapshot *out)
+{
+	if (out == NULL)
+		return -EINVAL;
+	if (!selected_record_valid)
+		return -ESTALE;
+	int result = media_record_validate(&selected_record, out);
+	if (result)
+		selected_record_valid = false;
+	return result;
+}
+
+int record_selected_step(int delta, media_record_snapshot *out)
+{
+	if (out == NULL)
+		return -EINVAL;
+	if (!selected_record_valid)
+		return -ESTALE;
+	int result = media_record_step_wrap(&selected_record, delta, out);
+	if (result)
+	{
+		selected_record_valid = false;
+		return result;
+	}
+	selected_record = *out;
+	select_index = record_total - out->index - 1;
+	return 0;
+}
+
+int record_selected_mark_read(void)
+{
+	if (!selected_record_valid)
+		return -ESTALE;
+	media_record_snapshot before = selected_record;
+	media_record_snapshot updated;
+	int result = media_record_mark_read(&before, &updated);
+	if (result == 0 || result == -EUCLEAN)
+	{
+		selected_record = updated;
+		/* This mutation changes no order or other record. Carry just its version
+		 * across matching page copies; a later background mutation still stales them. */
+		for (int row = 0; row < page_count; ++row)
+		{
+			media_record_snapshot *copy = &record_page[row];
+			if (copy->epoch != before.epoch || copy->revision != before.revision ||
+				copy->info.type != before.info.type)
+				continue;
+			if (copy->index == before.index)
+				*copy = updated;
+			else
+			{
+				copy->epoch = updated.epoch;
+				copy->revision = updated.revision;
+			}
+		}
+	}
+	return result;
+}
+
+int record_selected_path(char *path, size_t capacity, media_record_snapshot *out)
+{
+	if (path == NULL || capacity == 0 || out == NULL)
+		return -EINVAL;
+	path[0] = '\0';
+	int result = record_selected_get(out);
+	if (result)
+		return result;
+	if (out->info.file_type != PHOTO_TYPE && out->info.file_type != VIDEO_TYPE)
+		return -ENOTSUP;
+	const char *name = out->info.file_name;
+	if (memchr(name, '\0', sizeof(out->info.file_name)) == NULL || !name[0] ||
+		strchr(name, '/') || strchr(name, '\\') || out->info.type != rec_file_type)
+		return -EINVAL;
+	int length = snprintf(path, capacity, "%s%s", cur_record_path, name);
+	if (length < 0 || (size_t)length >= capacity)
+		result = -ENAMETOOLONG;
+	else if (access(path, F_OK) != 0)
+		result = -errno;
+	if (result)
+		path[0] = '\0';
+	return result;
+}
+
+void record_prompt_clear(void)
+{
+	lv_obj_t *window = record_prompt_window;
+	record_prompt_window = NULL;
+	record_prompt_button.user_data = NULL;
+	record_prompt_returns_to_list = false;
+	if (window != NULL)
+		lv_obj_del(window);
+}
+
+static void record_prompt_confirm(lv_obj_t *obj)
+{
+	bool return_to_list = record_prompt_returns_to_list;
+	record_prompt_clear();
+	if (return_to_list)
+		goto_layout(pLAYOUT(file_list));
+}
+
+void record_prompt_show(enum btn_string_id message, bool return_to_list)
+{
+	record_prompt_clear();
+	record_prompt_returns_to_list = return_to_list;
+	record_prompt_window = prompt_window_create(text_str(message), record_prompt_confirm);
+	if (record_prompt_window == NULL)
+		return;
+	lv_obj_t *box = lv_obj_get_child(record_prompt_window, NULL);
+	lv_obj_t *button = box ? lv_obj_get_child(box, NULL) : NULL;
+	if (button == NULL || button->user_data == NULL)
+	{
+		record_prompt_clear();
+		return;
+	}
+	/* The shared helper reuses its button data on every creation. Keep this
+	 * dialog's callback independent until Confirm or a layout quit closes it. */
+	record_prompt_button = *(btn_data *)button->user_data;
+	record_prompt_button.user_data = NULL;
+	button->user_data = &record_prompt_button;
+}
+
+void record_selection_error(int result)
+{
+	if (result == -ESTALE)
+	{
+		selected_record_valid = false;
+		goto_layout(pLAYOUT(file_list));
+		return;
+	}
+	enum btn_string_id message = result == -ENODEV ? STR_NO_SD_CARD :
+		result == -ENOENT ? STR_FILE_CORRUPTED :
+		result == -ENOTSUP ? STR_ERROR_FILE_TYPE : STR_FILE_RW_ERROR;
+	record_prompt_show(message, true);
 }
 
 int record_index_get(void)
@@ -64,6 +260,9 @@ char *cur_record_path_get(void)
 
 void carr_record_way_set(media_type way)
 {
+	selected_record_valid = false;
+	page_count = 0;
+	page_offset = 0;
 	rec_file_type = way;
 	switch (rec_file_type)
 	{
@@ -181,12 +380,21 @@ extern lv_obj_t *list_window_btn_create(lv_obj_t *parent, int x, int y, int w, i
 
 static void window_open_file_btn_up(lv_obj_t *obj)
 {
-	if (record_info_get()->file_type == VIDEO_TYPE)
+	media_record_snapshot selected;
+	int result = record_selected_get(&selected);
+	if (result)
+	{
+		record_selection_error(result);
+		return;
+	}
+	if (selected.info.file_type == VIDEO_TYPE)
 	{
 		goto_layout(pLAYOUT(video));
 	}
-	else if (record_info_get()->file_type == PHOTO_TYPE)
+	else if (selected.info.file_type == PHOTO_TYPE)
 		goto_layout(pLAYOUT(photo));
+	else
+		record_selection_error(-ENOTSUP);
 }
 static void window_open_file_btn_create(lv_obj_t *parent, int btn_index)
 {
@@ -204,12 +412,12 @@ static void window_delete_file_btn_up(lv_obj_t *obj)
 	{
 		lv_obj_del(window);
 	}
-	int select_index = record_index_get();
-	int total = record_total_get();
-	const media_type type = record_file_type_get();
-	media_file_delete(type, total - select_index - 1);
-	total = media_file_total_get(type, false);
-	goto_layout(pLAYOUT(file_list));
+	int result = selected_record_valid ? media_record_delete(&selected_record) : -ESTALE;
+	selected_record_valid = false;
+	if (result)
+		record_selection_error(result);
+	else
+		goto_layout(pLAYOUT(file_list));
 }
 static void window_delete_file_btn_create(lv_obj_t *parent, int btn_index)
 {
@@ -223,12 +431,17 @@ static void window_delete_all_file_btn_up(lv_obj_t *obj)
 {
 
 	start_delete_media(record_delete_type);
-	while (delete_media_status())
+	int busy;
+	while ((busy = delete_media_status()) > 0)
 	{
 		ak_sleep_ms(10);
 	}
-	Debug("====================>>>%d\n", delete_media_status());
-	goto_layout(pLAYOUT(file_list));
+	selected_record_valid = false;
+	int result = busy < 0 ? busy : delete_media_result();
+	if (result)
+		record_selection_error(result);
+	else
+		goto_layout(pLAYOUT(file_list));
 }
 
 static void window_delete_all_file_btn_create(lv_obj_t *parent, int btn_index)
@@ -290,7 +503,7 @@ static void file_list_section_flush(void)
 	{
 		char buf[16];
 		memset(buf, 0, sizeof(buf));
-		sprintf(buf, "%03d/%03d", select_index + 1, record_total);
+		snprintf(buf, sizeof(buf), "%03d/%03d", select_index + 1, record_total);
 		lv_label_set_text(label, buf);
 	}
 }
@@ -310,30 +523,28 @@ static void data_list_btn_up(lv_obj_t *obj)
 	{
 		return;
 	}
-	int index = LIST_CURR_PAGE * LIST_DISPLAY_MAX + obj->obj_id;
-
-	lv_obj_t *cont = lv_obj_get_child_form_id(obj, obj->obj_id);
-	Debug("%p\n", cont);
-	lv_obj_t *label = lv_obj_get_child_form_id(cont, obj->obj_id);
-	Debug("%p\n", label);
-	record_info = media_info_get(rec_file_type, record_total - index - 1);
-	if (record_info == NULL)
+	int result = record_page_select((int)obj->obj_id);
+	if (result)
 	{
-		Debug("===========>>>mdeia_info_get fail   index:%d\n\n", index);
+		record_selection_error(result);
 		return;
 	}
-	record_index_set(index);
 	file_list_section_flush();
 	record_list_window_create();
 
 	if (rec_file_type == FILE_TYPE_SD_ALARM)
 	{
-		media_file_new_clear(rec_file_type, record_total - index - 1);
-		if (label != NULL)
+		result = record_selected_mark_read();
+		lv_obj_t *cont = lv_obj_get_child_form_id(obj, obj->obj_id);
+		lv_obj_t *label = cont ? lv_obj_get_child_form_id(cont, obj->obj_id) : NULL;
+		if ((result == 0 || result == -EUCLEAN) && label != NULL)
 		{
-			Debug("%p,%s,%d\n", label, record_info->file_name, index);
 			lv_obj_set_style_local_text_color(label, LV_BTN_PART_MAIN, LV_STATE_DEFAULT, lv_color_hex(0xffffff));
 		}
+		if (result == -ESTALE || result == -ENODEV)
+			record_selection_error(result);
+		else if (result && result != -EROFS)
+			record_prompt_show(STR_FILE_RW_ERROR, false);
 	}
 }
 
@@ -367,14 +578,7 @@ static lv_obj_t *data_list_btn_create(lv_obj_t *parent, int x, int y, int w, int
 	if (i < 0)
 		return list_btn;
 
-	media_info *info = NULL;
-	int index = record_total - LIST_CURR_PAGE * LIST_DISPLAY_MAX - i - 1;
-	info = media_info_get(rec_file_type, index);
-	if (info == NULL)
-	{
-		Debug("==========>>>mdeia_info_get fail   index:%d\n\n", index);
-		return NULL;
-	}
+	const media_info *info = &record_page[i].info;
 
 	lv_obj_t *img = lv_img_create(cont, NULL);
 	lv_obj_set_pos(img, 16, 13);
@@ -475,28 +679,15 @@ static lv_obj_t *data_list_btn_create(lv_obj_t *parent, int x, int y, int w, int
 	return list_btn;
 }
 
-static void file_list_flush(void)
+static int file_list_flush(void)
 {
 	lv_list_clean(data_list);
-
+	int result = record_page_load();
 	int i = 0;
-	int j = record_total - (LIST_CURR_PAGE * LIST_DISPLAY_MAX);
-	// Debug("LIST_CURR_PAGE:%d j:%d\n",LIST_CURR_PAGE,j);
-	for (; i < LIST_DISPLAY_MAX; i++, j--)
+	for (; i < page_count; ++i)
 	{
-		if (j == 0)
-		{
-			break;
-		}
-
-		// Debug("LIST_CURR_PAGE:%d j:%d\n",LIST_CURR_PAGE,j);
-		if (data_list_btn_create(data_list, 0, (i)*LIST_BTN_HEIGHT, 630, LIST_BTN_HEIGHT, i) == NULL)
-		{
-			i--;
-			record_total -= 1;
-		}
+		data_list_btn_create(data_list, 0, i * LIST_BTN_HEIGHT, 630, LIST_BTN_HEIGHT, i);
 	}
-	// Debug("LIST_CURR_PAGE:%d i:%d\n",LIST_CURR_PAGE,i);
 
 	/* 创建10个空表格，使屏幕哪怕列表未满10个也能做上下拉操作 */
 	if (i < LIST_ONCE_DISPLAY_MAX)
@@ -504,6 +695,11 @@ static void file_list_flush(void)
 		data_list_btn_create(data_list, 0, (i)*LIST_BTN_HEIGHT, 630, LIST_BTN_HEIGHT * (LIST_ONCE_DISPLAY_MAX - i), -1);
 		data_list_btn_create(data_list, 0, (i)*LIST_BTN_HEIGHT, 630, 10, -1);
 	}
+	file_list_section_flush();
+	/* The completion event refreshes this page when the index is ready. */
+	if (result < 0 && result != -EAGAIN)
+		record_prompt_show(result == -ENODEV ? STR_NO_SD_CARD : STR_FILE_RW_ERROR, false);
+	return result;
 }
 
 static void data_list_prev_page_flush(void)
@@ -532,14 +728,6 @@ static void data_list_next_page_flush(void)
 
 static void data_list_display_init(void)
 {
-	if (LIST_NEXT_PAGE * LIST_DISPLAY_MAX >= record_total)
-	{
-		select_index = 0;
-	}
-	printf("FILE_LIST_TOATL:%d LIST_CURR_PAGE:%d\n", record_total, LIST_CURR_PAGE);
-	if (record_total == 0)
-		return;
-
 	file_list_flush();
 
 	if (record_index_get() > 0)
@@ -547,15 +735,13 @@ static void data_list_display_init(void)
 		list_btn_display_set(0);
 	}
 
-	lv_obj_t *label1 = lv_label_create(lv_scr_act(), NULL);
+	lv_obj_t *label1 = lv_obj_get_child_form_id(lv_scr_act(), 999);
+	if (label1 == NULL)
+		label1 = lv_label_create(lv_scr_act(), NULL);
 	lv_obj_set_pos(label1, 798, 38);
 	lv_label_set_align(label1, LV_LABEL_ALIGN_LEFT);
 	static char buf[32] = {0};
-	if (record_total == 0)
-	{
-		select_index = -1;
-	}
-	sprintf(buf, "%03d/%03d", select_index + 1, record_total);
+	snprintf(buf, sizeof(buf), "%03d/%03d", select_index + 1, record_total);
 	lv_label_set_text(label1, buf);
 	lv_obj_set_id(label1, 999);
 }
@@ -631,10 +817,9 @@ extern bool video_decode_wait_thread_status(void);
 static void media_thumb_open_task(lv_task_t *task_t)
 {
 
-	if (video_decode_wait_thread_status() == false && !is_video_recording())
+	if (!monitor_shutdown_busy() && video_decode_wait_thread_status() == false && !is_video_recording())
 	{
-		forced_scan_media_file(rec_file_type);
-		record_total = media_file_total_get(rec_file_type, 0);
+		/* The card worker owns the scan. Read only the current index page. */
 		data_list_display_init();
 		Debug("rec_file_type===========>%d      rec_file_total===========>%d\n", rec_file_type, record_total);
 		media_thumb_device_open(DECODE_WIDTH, DECODE_HIGHT);
@@ -652,10 +837,8 @@ static void media_thumb_open_task(lv_task_t *task_t)
 static void record_play_parameter_init(void)
 {
 
-	if (video_decode_wait_thread_status() == false && !is_video_recording())
+	if (!monitor_shutdown_busy() && video_decode_wait_thread_status() == false && !is_video_recording())
 	{
-		forced_scan_media_file(rec_file_type);
-		record_total = media_file_total_get(rec_file_type, 0);
 		data_list_display_init();
 		media_thumb_device_open(DECODE_WIDTH, DECODE_HIGHT);
 		Debug("rec_file_type===========>%d      rec_file_total===========>%d\n", rec_file_type, record_total);
@@ -676,16 +859,8 @@ static void alarm_event_callback(unsigned long arg1, unsigned long arg2)
 {
 	if (rec_file_type == FILE_TYPE_SD_ALARM)
 	{
-		record_total = media_file_total_get(rec_file_type, 0);
 		file_list_flush();
 	}
-}
-
-void file_list_sdcard_callback(unsigned long arg1, unsigned long arg2)
-{
-	// printf("%s ==========================>>%d\n\r",__func__,curr_insert_state);
-	goto_layout(pLAYOUT(file_list));
-	setting_sdcard_callback(arg1, arg2);
 }
 
 static void LAYOUT_ENETER_FUNC(file_list)
@@ -698,13 +873,14 @@ static void LAYOUT_ENETER_FUNC(file_list)
 
 	setting_bg_display();
 
-	sdcard_event_register(file_list_sdcard_callback);
+	sdcard_event_register(setting_sdcard_callback);
 
 	alarm_event_register(alarm_event_callback);
 }
 
 static void LAYOUT_QUIT_FUNC(file_list)
 {
+	record_prompt_clear();
 	if ((layout *)target_layout != &layout_video && (layout *)target_layout != &layout_photo && (layout *)target_layout != &layout_file_list)
 	{
 		video_play_stop();

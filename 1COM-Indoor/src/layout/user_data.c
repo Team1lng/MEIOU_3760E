@@ -1,3 +1,4 @@
+#include "system_time.h"
 #include "user_data.h"
 #include <time.h>
 #include <stdio.h>
@@ -8,6 +9,13 @@
 #include "stdlib.h"
 #include "layout_define.h"
 #include "ak_drv_wdt.h"
+#include "monitor_exit_trace.h"
+
+/* R35 experiment: periodic page-cache drop can evict cold exit/standby code
+ * and resource pages. Keep the legacy behavior available for A/B builds. */
+#ifndef MEIOU_PERIODIC_DROP_CACHES
+#define MEIOU_PERIODIC_DROP_CACHES 0
+#endif
 
 static user_data_info user_data = {0};
 
@@ -232,7 +240,7 @@ void app_version_create(int ver)
 	write(fd, &ver, sizeof(int));
 
 	close(fd);
-	system("sync");
+	sync();
 	return;
 }
 
@@ -248,7 +256,7 @@ int local_app_version_get(void)
 	read(fd, &ver, sizeof(int));
 
 	close(fd);
-	system("sync");
+	sync();
 	printf("%s===============>>>%d\n", __func__, ver);
 	return ver;
 }
@@ -265,7 +273,7 @@ int sd_app_version_get(void)
 	read(fd, &ver, sizeof(int));
 
 	close(fd);
-	system("sync");
+	sync();
 	printf("%s===============>>>%d\n", __func__, ver);
 	return ver;
 }
@@ -280,7 +288,7 @@ bool app_updata_check(void)
 		printf("*****************************************\n");
 		// user_data_reset();//版本不一样说明结构体也变动，再复位意义不大，直接删除源文件
 		system("rm -rf " USER_DATA_PATH);
-		system("sync");
+		sync();
 
 		user_data = user_data_default;
 		user_data_save();
@@ -643,10 +651,32 @@ void user_language_control(void)
 	}
 }
 
+void wifi_recover(bool mqtt_offline)
+{
+	if (Wlan0UsesRtl8188())
+	{
+		if (wifi_usb_module_enable() && wifi_reconnect_allowed() &&
+			user_data_get()->pairing_mode == WLAN_NET &&
+			current_layout_get() != &layout_add_wifi &&
+			current_layout_get() != &layout_setting_wifi &&
+			current_layout_get() != &layout_connect_wifi)
+			system("/app/app/hi3881_reload.sh");
+	}
+	else if (mqtt_offline)
+	{
+		if (user_data_get()->wifi.wifi_connect_flag)
+			system("/app/app/hi3881_reload.sh");
+	}
+	else
+	{
+		system("/usr/sbin/wifi_driver.sh sta &");
+	}
+}
+
 void wlan0_health_handler(void *data)
 {
-	printf("Reload the WiFi module.... \n");
-	system("/app/app/hi3881_reload.sh");
+	(void)data;
+	wifi_recover(false);
 }
 
 static bool user_data_save_flag = false;
@@ -656,6 +686,7 @@ bool user_data_save(void)
 	return true;
 }
 
+#if !MEIOU_DISABLE_WATCHDOG
 static bool watch_dog_flag = false;
 void watchdog_open(void)
 {
@@ -683,6 +714,7 @@ void watch_dog_feed(void)
         ak_drv_wdt_feed();
     }
 }
+#endif
 
 static void *user_data_task(void *arg)
 {
@@ -692,6 +724,9 @@ static void *user_data_task(void *arg)
 	bool TimerReboot = false;
 	ak_get_ostime(&tv1);
 	ak_get_ostime(&tv3);
+#if PERF_TRACE_VERBOSE
+	printf("[PERF_R35] periodic_drop_caches=%d\n", MEIOU_PERIODIC_DROP_CACHES);
+#endif
 	// 看门狗已改为在 UI 线程打开并喂狗（layout_define.c 的 watchdog_ui_task_start）
 	// watchdog_open();
 	while (1)
@@ -709,7 +744,7 @@ static void *user_data_task(void *arg)
 
 				close(fd);
 
-				system("sync");
+				sync();
 			}
 			user_data_save_flag = false;
 		}
@@ -718,16 +753,30 @@ static void *user_data_task(void *arg)
 		if ((tv2.sec - tv1.sec) > 3 * 60)
 		{
 			tv1 = tv2;
-			system("sync");
-			system("echo 3 > /proc/sys/vm/drop_caches");
+			sync();
+#if MEIOU_PERIODIC_DROP_CACHES
+#if PERF_TRACE_VERBOSE && PERF_TRACE_EXIT_MEMORY
+			monitor_memory_cache_cycle(-1);
+#endif
+			int cache_fd = open("/proc/sys/vm/drop_caches", O_WRONLY | O_CLOEXEC);
+			bool cache_written = false;
+			if (cache_fd >= 0) {
+				cache_written = write(cache_fd, "3\n", 2) == 2;
+				if (!cache_written) perror("drop_caches");
+				close(cache_fd);
+			}
+#if PERF_TRACE_VERBOSE && PERF_TRACE_EXIT_MEMORY
+			monitor_memory_cache_cycle(cache_written);
+#endif
+#endif
 			
 			timer = time(NULL);
 			tm_info = localtime(&timer);
 			
 			if(TimerReboot == true)
 			{
-				system("hwclock -w");
-				system("sync");
+				if (system_time_write_rtc() < 0) perror("write RTC");
+				sync();
 				system("reboot");
 			}
 			if (tm_info->tm_hour == 11 && tm_info->tm_min >= 30 && tm_info->tm_min < 33) {
@@ -751,7 +800,6 @@ static void *user_data_task(void *arg)
 			!is_jpg_record_ing() && 
 			!is_video_recording())
 		{
-			extern int Wlan0HealthCheck(int interval, int error_count, void (*error_handler)(void *));
 			int status = Wlan0HealthCheck(2000, 5, wlan0_health_handler);
 			if (status)
 			{
@@ -759,6 +807,9 @@ static void *user_data_task(void *arg)
 			}
 		}
 
+#if PERF_TRACE_VERBOSE && PERF_TRACE_EXIT_MEMORY
+		monitor_memory_tick();
+#endif
 		ak_sleep_ms(1 * 1000);
 	}
 	ak_thread_exit();
@@ -827,7 +878,7 @@ void user_data_reset(void)
 	memcpy(user_data_default.tuya_info.tuya_uuid, user_data.tuya_info.tuya_uuid, sizeof(user_data.tuya_info.tuya_uuid));
 	memcpy(user_data_default.tuya_info.tuya_key, user_data.tuya_info.tuya_key, sizeof(user_data.tuya_info.tuya_key));
 	system("rm -rf " USER_DATA_PATH);
-	system("sync");
+	sync();
 
 	// user_net_pairing pairing_mode = user_data.pairing_mode;
 	// char  tuya_uuid[IPC_UUID_LEN] = {0};

@@ -800,6 +800,7 @@ T_VOID l2_clr_status(T_U8 buf_id)
 static T_VOID l2_clear_dma(T_U8 buf_id)
 {
     T_U8 state;
+    T_U32 retries = MAX_DMA_WAIT_TIME;
 	T_U32 i;
     
     // if there is l2 dma request still not finish
@@ -825,7 +826,13 @@ static T_VOID l2_clear_dma(T_U8 buf_id)
         //if there are still l2 dma not finish, mostly becoz the data transfer between 
         //l2 and device controller already broken, we mannully set status to make sure dma finish
         while(REG32(L2_DMA_REQ)&(1<<(24+buf_id)))
-        {            
+        {
+            if (!retries)
+            {
+                l2_reset();
+                return;
+            }
+            --retries;
             if(BUF2MEM == s_L2_DMA[buf_id].tran_dir)
             {
                 l2_set_status(buf_id,8);

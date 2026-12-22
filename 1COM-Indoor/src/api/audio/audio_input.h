@@ -9,6 +9,7 @@ bool audio_input_start(void);
 bool audio_input_stop(void);
 
 bool audio_input_close(void);
+bool audio_input_is_running(void);
 
 #endif
 

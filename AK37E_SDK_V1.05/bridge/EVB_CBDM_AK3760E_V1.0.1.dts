@@ -203,8 +203,12 @@
                             XGPIO_019_FUNC_SD1_CMD
                             XGPIO_020_FUNC_SD1_D3
                             XGPIO_021_FUNC_SD1_D2>;
-        /*anyka,pull = <0x00010010 0x00010010 0x00010001 0x00010010 0x00010010 0x00010010>;*/
-	    anyka,pull = <0x1010310>;
+        /* 与 V1.10 实际烧录的 cloudOS.dtb 逐位一致：
+         * DAT/CMD = 上拉使能 + drive=0；MCLK(GPIO18) = 无上下拉 + drive=0
+         * 原值 <0x1010310> 会给 6 根线都设 drive=3（最强驱动）+ MCLK 上拉，
+         * 41.6MHz 下边沿过冲/振铃，DAT 全线 CRC 错（-84）而 CMD 正常。
+         */
+        anyka,pull = <0x00010010 0x00010010 0x00010001 0x00010010 0x00010010 0x00010010>;
     };
 
     /* mci1_idle_pins  means: pull up or pull down disable; ie disable */
@@ -371,18 +375,23 @@
     status = "okay";
 };
 
-/* 7 inch mipi */
+/* 屏参：与 V1.10 保持一致，只保留 7 寸 IPS 单 IC 这一路。
+ * 原来 4 路同时 okay(7_TN / 7_IPS / 8INCH / 10.1 IPS)，驱动按节点枚举顺序
+ * 取到了 8 寸那路(panel-dsi-clk=600 / pclk-div=9)，
+ * 而 V1.10 实际用的是 7 寸 IPS(panel-dsi-clk=320 / pclk-div=9 / hbp=136)，
+ * 参数不符 → 屏参异常。V1.10 的 dts 里也只开了这一路，其余全部 disable。
+ */
 &adt07029bm30_7_TN{
-    status = "okay";
+    status = "disable";
 };
 &adt07029bm30_7_IPS{
     status = "okay";
 };
 &MIPI_8INCH_IPS_1024x600{
-    status = "okay";
+    status = "disable";
 };
 &adt07029bm30_10_IPS{
-    status = "okay";
+    status = "disable";
 };
 
 &usb {
@@ -696,12 +705,27 @@
     pinctrl-2 = <&mci0_detect_pins>;
     power-pins = <&gpio 83 1>;  //power-pins is which wifi_en_pins describes
     //rst-pins =   <&gpio 32 1>;  //power-pins is which wifi_rst_pins describes
-    status = "okay";
+    /*
+     * SD0 仅供 SDIO WiFi(hi3881) 使用。现改用 USB RTL8188FTV，总线上无设备，
+     * ak_mci 在 mmc0 上会反复报 error -22。V1.10 方案同样关闭此节点。
+     */
+    status = "disable";
 };
 
 &mmc1 {
-    bus-width = <0x4>;
-    max-frequency = <50000000>;
+    /* 1-bit（只用 DAT0）：4-bit 下 status 报 bit8 STARTBIT_ERR + bit1 DATACRCFAIL，
+     * 而 400kHz 初始化阶段是 1-bit、能读到容量 → 怀疑 DAT1~DAT3 通路。
+     * 注意：上次 1-bit 测试时供电脚还是错的 GPIO35，结论无效，这次供电阻已修正。
+     */
+    bus-width = <0x1>;
+    /*
+     * 降到 25MHz（SD 默认速度档）。
+     * 现象：41.6MHz 下每个数据块都报 -84(EILSEQ)，但 CMD 响应正常(0x900)、
+     *      400kHz 读 CID/CSD 正常；换 V1.10 的 ak_mci.ko 后完全相同，
+     *      u-boot 侧也读不动 → 驱动与 dts 差异均已排除，先按速率余量处理。
+     * 若 25MHz 可挂载，说明是卡的高速率档不达标或数据线余量不足。
+     */
+    max-frequency = <25000000>;
     /*
      *  detect mode:
      *  (1) non-removable;
@@ -721,8 +745,12 @@
     /*
     * support tf card circuit enable function
     */
+    /* TF 卡供电使能：GPIO35（高有效），与 u-boot 的 "sd gpio:35 power on:1" 一致。
+     * 注意：GPIO36 是 lcdc 的 pwr-gpio(ACTIVE_HIGH)，之前把 mmc1 的 power-pins
+     * 改成 GPIO36+power-inverted 会让 mmc1 把 36 拉低，与 ak_fb 抢同一根线，
+     * 结果屏只剩背光、没有图像。这里必须留在 GPIO35。
+     */
     power-pins = <&gpio XGPIO_035 1>;      //power-pins is which tf_en_pins describes
-    //power-inverted;
     status = "okay";
 };
 

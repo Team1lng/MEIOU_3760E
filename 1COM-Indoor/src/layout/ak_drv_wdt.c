@@ -6,6 +6,7 @@
 #include "ak_log.h"
 #include "ak_common.h"
 
+#if !MEIOU_DISABLE_WATCHDOG
 #define WATCHDOG_FILE_PATH "/dev/watchdog"
 #define WATCHDOG_IOCTL_BASE 'W'
 #define WDIOC_KEEPALIVE _IOR(WATCHDOG_IOCTL_BASE, 5, int)
@@ -115,3 +116,4 @@ int ak_drv_wdt_close(void)
 
     return AK_SUCCESS;
 }
+#endif

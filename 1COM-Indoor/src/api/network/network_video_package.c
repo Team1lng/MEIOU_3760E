@@ -14,6 +14,8 @@
 #include <sys/socket.h>
 // #include <netinet/ip_icmp.h>
 #include <sys/ioctl.h>
+#include <stdatomic.h>
+#include <time.h>
 #include <bits/ioctls.h>
 #include <net/if.h>
 #include <linux/if_ether.h>
@@ -49,7 +51,7 @@
 
 #define VIDEO_PACKAGE_SIZE_MAX (32 * 1024) // 1500 //10*1024//1510 //32
 
-#define VIDEO_FRAME_MAX (512 * 1024)
+#define VIDEO_FRAME_MAX (256 * 1024)
 
 #define VIDEO_IP_ADDRES "255.255.255.255" //"192.168.37.1"//
 
@@ -162,8 +164,8 @@ static void network_video_send_release_all(void)
 	ak_thread_mutex_unlock(&network_video_send_head_mutex);
 }
 
-static bool network_video_send_thread_run = false;
-static bool networK_video_send_task_run = false;
+static atomic_bool network_video_send_thread_run = false;
+static atomic_bool networK_video_send_task_run = false;
 static bool network_video_send_ready = false;
 static int video_package_send_fd = -1;
 static bool network_video_send_socket_open(void)
@@ -366,7 +368,13 @@ bool network_video_send_package_open(unsigned long id)
 	network_video_send_eth_id = id;
 	networK_video_send_task_run = true;
 	ak_pthread_t thread_id;
-	ak_thread_create(&thread_id, network_video_send_package_task, NULL, ANYKA_THREAD_NORMAL_STACK_SIZE, -1);
+	network_video_send_thread_run = true;
+	if (ak_thread_create(&thread_id, network_video_send_package_task, NULL, ANYKA_THREAD_NORMAL_STACK_SIZE, -1) != 0) {
+		network_video_send_thread_run = false;
+		networK_video_send_task_run = false;
+		network_video_send_eth_id = 0;
+		return false;
+	}
 	ak_thread_detach(thread_id);
 
 	return true;
@@ -403,9 +411,9 @@ bool network_video_send_package_push(char type, const char *data, int len)
 	return true;
 }
 
-static int network_video_receive_eth_id = 0;
-static bool network_video_receive_thread_run = false;
-static bool networK_video_receive_task_run = false;
+static atomic_int network_video_receive_eth_id = 0;
+static atomic_bool network_video_receive_thread_run = false;
+static atomic_bool networK_video_receive_task_run = false;
 static int video_package_receive_fd = -1;
 
 static bool network_video_receive_socket_open(int receive_eth_id)
@@ -500,7 +508,8 @@ static bool network_video_receive_socket_open(int receive_eth_id)
 	}
 #endif
 
-	int recv_buf_size = 1024 * 1024 * 2; // 100 * 1024;
+	/* Request one maximum encoded frame. Linux accounts extra space for packet headers. */
+	int recv_buf_size = VIDEO_FRAME_MAX;
 	if (setsockopt(video_package_receive_fd, SOL_SOCKET, SO_RCVBUF, &recv_buf_size, sizeof(int)) < 0)
 	{
 		perror("setsockopt SO_RCVBUF\n");
@@ -514,8 +523,10 @@ static bool network_video_receive_socket_open(int receive_eth_id)
 	{
 		perror("fail to getsockopt");
 	}
-
-	printf("SO_RCVBUF = %dk\n", opt_val / 1024);
+	else
+	{
+		printf("SO_RCVBUF = %dk\n", opt_val / 1024);
+	}
 
 #endif
 	printf("create video receive socket success \n");
@@ -545,7 +556,7 @@ typedef enum
 
 extern unsigned long long os_get_ms(void);
 
-static bool receive_frame_push = false;
+static atomic_bool receive_frame_push = false;
 extern OPERATE_RET ipc_app_sync_utc_time(VOID);
 extern bool get_p2p_online_status(void);
 static void *network_video_receive_package_task(void *arg)
@@ -554,11 +565,9 @@ static void *network_video_receive_package_task(void *arg)
 	fd_set readfds;
 	struct timeval timeout;
 
-	network_video_receive_thread_run = true;
 	receive_frame_push = false;
 
 	int receive_eth_id = *((int *)arg);
-	network_video_receive_eth_id = receive_eth_id;
 	extern void request_send_I_frame_cmd(network_device ch);
 	if (network_common_socket_eth_p_get(0, network_get_id_outdoor1(network_local_device_get()), 0) == network_video_receive_eth_id)
 	{
@@ -568,10 +577,14 @@ static void *network_video_receive_package_task(void *arg)
 	{
 		request_send_I_frame_cmd(DEVICE_OUTDOOR_2);
 	}
-	network_video_receive_socket_open(receive_eth_id);
+	char *buffer = NULL;
+	record_data_node node = {0};
+	if (!network_video_receive_socket_open(receive_eth_id))
+		goto finish;
 
 	// bool ss_start_event = monitor_channel_get() ==  MON_CH_DOOR_1 ?  (monitor_config_get()->outdoor1->motion_duration >= 30 ? true :  false) : (monitor_config_get()->outdoor2->motion_duration >= 30 ? true :  false);
 	tuya_ss_status ss_event_status = SS_IDLE;
+	time_t next_storage_check = 0;
 	// unsigned long long receive_frame_pts = 0;
 	// unsigned long long receive_video_index = 0;
 	unsigned int receive_frame_count = 0;
@@ -582,10 +595,8 @@ static void *network_video_receive_package_task(void *arg)
 	bool frist_tuya_i_frame = false;
 	int send_tuya_frame_count = 0;
 
-	record_data_node node;
-
 	char *buf_ptr = NULL;
-	char *buffer = ak_mem_alloc(MODULE_ID_VDEC, VIDEO_PACKAGE_SIZE_MAX);
+	buffer = ak_mem_alloc(MODULE_ID_VDEC, VIDEO_PACKAGE_SIZE_MAX);
 	// char receive_frame_key_frame = 0;
 	if (get_p2p_online_status())
 	{
@@ -593,6 +604,8 @@ static void *network_video_receive_package_task(void *arg)
 	}
 
 	node.data = ak_mem_alloc(MODULE_ID_VDEC, VIDEO_FRAME_MAX);
+	if (!buffer || !node.data)
+		goto finish;
 	node.is_video = true;
 	// extern unsigned long long os_get_ms();
 	// unsigned long long x = os_get_ms();
@@ -611,19 +624,22 @@ static void *network_video_receive_package_task(void *arg)
 		int tuya_record_status = tuya_ipc_ss_get_status();
 // printf("-----------------------%d:%d \n",ss_start_event,monitor_enter_way_get());
 #if 1
-		if (ss_event_status == SS_IDLE && ((monitor_enter_way_get() == MONITOR_ENTER_MONTION) || monitor_enter_way_get() == MONITOR_ENTER_CALL) && (is_sdcard_insert() == true) && (tuya_record_status != E_STORAGE_ONGOING) && (tuya_record_status != E_STORAGE_START) && (tuya_ipc_register_status_get() == E_IPC_ACTIVEATED))
+		if (networK_video_receive_task_run && ss_event_status == SS_IDLE && ((monitor_enter_way_get() == MONITOR_ENTER_MONTION) || monitor_enter_way_get() == MONITOR_ENTER_CALL) && (is_sdcard_insert() == true) && (tuya_record_status != E_STORAGE_ONGOING) && (tuya_record_status != E_STORAGE_START) && (tuya_ipc_register_status_get() == E_IPC_ACTIVEATED))
 		{
 			bool get_tuya_audio_ring_buffer_append_status(void);
 			if (get_tuya_audio_ring_buffer_append_status() && send_tuya_frame_count > 5)
 			{
-				ss_event_status = SS_ONGING;
-
-				// tuya_ipc_ring_buffer_video_release_data();
-				tuya_ipc_ss_start_event();
-				Debug_Lib("tuya_ipc_ss_start_event==================================================>>>>>:%d ,%lld ms \n", tuya_ipc_ss_get_status(), os_get_ms());
+				struct timespec now;
+				if (clock_gettime(CLOCK_MONOTONIC, &now) == 0 &&
+				    now.tv_sec >= next_storage_check)
+				{
+					next_storage_check = now.tv_sec + 1;
+					if (tuya_sd_storage_ready() && tuya_ipc_ss_start_event() == OPRT_OK)
+						ss_event_status = SS_ONGING;
+				}
 			}
 		}
-		else if ((networK_video_receive_task_run == false || tuya_event_state_get() == TRANS_LIVE_VIDEO_START || (is_sdcard_insert() == false) || tuya_monitor_state_get()) && ss_event_status == SS_ONGING)
+		else if ((networK_video_receive_task_run == false || tuya_event_state_get() == TRANS_LIVE_VIDEO_START || !is_sdcard_insert() || format_sd_card_status() || tuya_monitor_state_get()) && ss_event_status == SS_ONGING)
 		{
 			ss_event_status = SS_STOP;
 			if ((tuya_record_status != E_STORAGE_READY_TO_STOP) && (tuya_record_status != E_STORAGE_STOP))
@@ -827,14 +843,16 @@ static void *network_video_receive_package_task(void *arg)
 		}
 	}
 
-	ak_mem_free(buffer);
-	ak_mem_free(node.data);
-
+finish:
+	if (buffer) ak_mem_free(buffer);
+	if (node.data) ak_mem_free(node.data);
 	network_video_receive_socket_close();
-	network_video_receive_thread_run = false;
+	network_video_receive_eth_id = 0;
+	networK_video_receive_task_run = false;
 
 	Debug_Lib("tuya_ipc_ss_get_status==================================================>>>>>:%d \n", tuya_ipc_ss_get_status());
 	printf("===========<<< network video receive finish >>>===========\n");
+	network_video_receive_thread_run = false;
 	ak_thread_exit();
 	return NULL;
 }
@@ -870,12 +888,20 @@ bool network_video_receive_package_open(unsigned long id)
 		return false;
 	}
 
+	if (atomic_exchange(&network_video_receive_thread_run, true))
+		return false;
 	static int eth_p_id;
 	eth_p_id = id;
+	network_video_receive_eth_id = id;
 	networK_video_receive_task_run = true;
 	printf("%s=============>>>0x%x\n", __func__, eth_p_id);
-
-	ak_thread_create(&receive_thread_id, network_video_receive_package_task, &eth_p_id, ANYKA_THREAD_NORMAL_STACK_SIZE, -1);
+	if (ak_thread_create(&receive_thread_id, network_video_receive_package_task, &eth_p_id, ANYKA_THREAD_NORMAL_STACK_SIZE, -1) != 0)
+	{
+		network_video_receive_eth_id = 0;
+		networK_video_receive_task_run = false;
+		network_video_receive_thread_run = false;
+		return false;
+	}
 	ak_thread_detach(receive_thread_id);
 	return true;
 }
@@ -885,7 +911,7 @@ int curr_network_video_receive_eth_id_get(void)
 	return network_video_receive_eth_id;
 }
 
-bool network_video_receive_package_close(void)
+bool network_video_receive_package_stop(void)
 {
 	if (networK_video_receive_task_run == false)
 	{
@@ -894,8 +920,20 @@ bool network_video_receive_package_close(void)
 	receive_frame_push = false;
 	networK_video_receive_task_run = false;
 	network_video_receive_eth_id = 0;
+	return true;
+}
+
+bool network_video_receive_package_close(void)
+{
+	if (!network_video_receive_package_stop())
+		return false;
 	video_decode_queue_reset();
 	// ak_thread_join(receive_thread_id);
 
 	return true;
+}
+
+bool network_video_workers_running(void)
+{
+	return network_video_send_thread_run || network_video_receive_thread_run;
 }

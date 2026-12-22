@@ -1,4 +1,6 @@
+#include "monitor_exit_trace.h"
 #include "network_common.h"
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -93,9 +95,68 @@ moniotr_config *monitor_config_get(void)
 	return &moniotr_conf;
 }
 
+/* 门口机的忙线心跳没有通话方 ID。本机挂断后只放行 Home，
+ * 收到空闲、新呼叫或其他室内机接听时立即恢复，重复忙线包不能续期。 */
+#define LOCAL_HANGUP_HOME_MS 6000
+static pthread_mutex_t talk_state_mutex = PTHREAD_MUTEX_INITIALIZER;
+static network_device local_hangup_door = DEVICE_UNKONW;
+static struct ak_timeval local_hangup_time;
+
+void outdoor_note_local_hangup(network_device device)
+{
+	if (device != DEVICE_OUTDOOR_1 && device != DEVICE_OUTDOOR_2)
+		return;
+	pthread_mutex_lock(&talk_state_mutex);
+	local_hangup_door = device;
+	ak_get_ostime(&local_hangup_time);
+	pthread_mutex_unlock(&talk_state_mutex);
+}
+
+static void outdoor_cancel_local_hangup(network_device device)
+{
+	pthread_mutex_lock(&talk_state_mutex);
+	if (local_hangup_door == device)
+		local_hangup_door = DEVICE_UNKONW;
+	pthread_mutex_unlock(&talk_state_mutex);
+}
+
+void outdoor_set_talk_busy(network_device device, bool busy)
+{
+	if (device != DEVICE_OUTDOOR_1 && device != DEVICE_OUTDOOR_2)
+		return;
+	pthread_mutex_lock(&talk_state_mutex);
+	OutDoor_Info.info[device - DEVICE_OUTDOOR_1].talk_busy = busy;
+	if (!busy && local_hangup_door == device)
+		local_hangup_door = DEVICE_UNKONW;
+	pthread_mutex_unlock(&talk_state_mutex);
+}
+
 bool get_outdoor_talk_state(MONITOR_CH ch)
 {
-	return OutDoor_Info.info[ch == MON_CH_DOOR_1 ? 0 : 1].talk_busy;
+	pthread_mutex_lock(&talk_state_mutex);
+	bool busy = OutDoor_Info.info[ch == MON_CH_DOOR_1 ? 0 : 1].talk_busy;
+	pthread_mutex_unlock(&talk_state_mutex);
+	return busy;
+}
+
+bool outdoor_busy_blocks_home(network_device device)
+{
+	if (device != DEVICE_OUTDOOR_1 && device != DEVICE_OUTDOOR_2)
+		return false;
+	pthread_mutex_lock(&talk_state_mutex);
+	bool busy = OutDoor_Info.info[device - DEVICE_OUTDOOR_1].talk_busy;
+	if (busy && local_hangup_door == device)
+	{
+		struct ak_timeval now;
+		ak_get_ostime(&now);
+		long elapsed = ak_diff_ms_time(&now, &local_hangup_time);
+		if (elapsed >= 0 && elapsed < LOCAL_HANGUP_HOME_MS)
+			busy = false;
+		else
+			local_hangup_door = DEVICE_UNKONW;
+	}
+	pthread_mutex_unlock(&talk_state_mutex);
+	return busy;
 }
 
 int get_outdoor_version(network_device ch)
@@ -550,6 +611,7 @@ static void net_common_outdoor_call_func(net_common_pack_info info)
 		printf("outdoor_call family error\n\n");
 		return;
 	}
+	outdoor_cancel_local_hangup(info.send_device);
 	extern bool outdoor_call_event_push(char, char);
 	outdoor_call_event_push(info.send_device, info.arg1);
 }
@@ -578,6 +640,8 @@ static void net_common_outdoor_talk_func(net_common_pack_info info)
 	}
 	printf("out door talk tlaking %d     monitor_ch%d      open:%d\n", info.arg1, monitor_ch, is_audio_talk_open());
 	network_device outdoor_device = talk_ch == MON_CH_DOOR_1 ? DEVICE_OUTDOOR_1 : DEVICE_OUTDOOR_2;
+	if (info.send_device != network_local_device)
+		outdoor_cancel_local_hangup(outdoor_device);
 	if ((is_audio_talk_open() == AI_AO_O) && (monitor_ch == talk_ch))
 	{
 		printf("out door talk tlaking %d \n", info.arg1);
@@ -728,6 +792,8 @@ static void net_common_def_exit_button_func(net_common_pack_info info)
 
 static void net_common_stream_status_func(net_common_pack_info info)
 {
+	if (info.send_device != DEVICE_OUTDOOR_1 && info.send_device != DEVICE_OUTDOOR_2)
+		return;
 	extern bool get_video_data_display_state(void);
 	bool monitor_message_ing(void);
 
@@ -748,11 +814,12 @@ static void net_common_stream_status_func(net_common_pack_info info)
 	// fflush(stdout);
 	// printf("OUTDOOR VERSION: %d.%d \n",arg1 >> 4,arg2);
 	set_outdoor_version(info.send_device, (info.arg1 >> 4) * 100 + info.arg2);
-	OutDoor_Info.info[info.send_device - DEVICE_OUTDOOR_1].talk_busy = info.arg1 & 0x02;
+	bool talk_busy = (info.arg1 & 0x02) != 0;
+	outdoor_set_talk_busy(info.send_device, talk_busy);
 	OutDoor_Info.info[info.send_device - DEVICE_OUTDOOR_1].fingerprint_module = info.arg1 & 0x04;
-	if (OutDoor_Info.info[info.send_device - DEVICE_OUTDOOR_1].talk_busy)
+	if (talk_busy)
 	{
-		extern bool device_monitor_busy_push(unsigned char arg1, unsigned char arg2);
+		extern void device_monitor_busy_push(unsigned long arg1, unsigned long arg2);
 		device_monitor_busy_push(info.send_device, 0);
 	}
 	// printf(PRINTF_GREEN"info.arg1:%d,receive from outdoor[%d] fingerprint_module[%d]........\n\r"PRINTF_NONE,info.arg1,info.send_device == DEVICE_OUTDOOR_1 ? 1 : 2,OutDoor_Info.info[info.send_device - DEVICE_OUTDOOR_1].fingerprint_module);
@@ -820,17 +887,19 @@ static void net_common_stream_status_func(net_common_pack_info info)
 static void net_common_mailbox_status_func(net_common_pack_info info)
 {
 	extern bool mailbox_status_detect_push(void);
-	if (info.send_device == DEVICE_OUTDOOR_1 && monitor_config_get()->outdoor1->mailbox_num != info.arg1)
+	if (info.send_device == DEVICE_OUTDOOR_1 &&
+	    __atomic_load_n(&monitor_config_get()->outdoor1->mailbox_num, __ATOMIC_RELAXED) != info.arg1)
 	{
 		printf(PRINTF_GREEN "door1_mailbox_status_func[%d] heart packet ........\n\r", info.arg1);
-		monitor_config_get()->outdoor1->mailbox_num = info.arg1;
+		__atomic_store_n(&monitor_config_get()->outdoor1->mailbox_num, info.arg1, __ATOMIC_RELAXED);
 		mailbox_status_detect_push();
 		return;
 	}
-	else if (info.send_device == DEVICE_OUTDOOR_2 && monitor_config_get()->outdoor2->mailbox_num != info.arg1)
+	else if (info.send_device == DEVICE_OUTDOOR_2 &&
+	         __atomic_load_n(&monitor_config_get()->outdoor2->mailbox_num, __ATOMIC_RELAXED) != info.arg1)
 	{
 		printf(PRINTF_GREEN "door2_mailbox_status_func[%d] heart packet ........\n\r", info.arg1);
-		monitor_config_get()->outdoor2->mailbox_num = info.arg1;
+		__atomic_store_n(&monitor_config_get()->outdoor2->mailbox_num, info.arg1, __ATOMIC_RELAXED);
 		mailbox_status_detect_push();
 		return;
 	}
@@ -1017,7 +1086,8 @@ static void *network_cmd_receive_task(void *arg)
 							{
 								set_outdoor_version(dev, 0);
 								dev_info_status_event_push(1, 0);
-								OutDoor_Info.info[0].talk_busy = OutDoor_Info.info[1].talk_busy = 0;
+								if (family == device_family_id)
+									outdoor_set_talk_busy(dev, false);
 							}
 							Debug_Lib(PRINTF_PURPLE "family[%d] device %d off line ..........\n\r" PRINTF_NONE, family, dev);
 						}
@@ -1099,8 +1169,13 @@ static void network_cmd_code_get(network_cmd_data *src, char *dst)
 	dst[7] = NET_COMMON_CMD_END;
 }
 
+#if PERF_TRACE_VERBOSE
+bool network_send_cmd_data_traced(network_cmd_data *data, struct monitor_hang_timing *trace)
+#else
 bool network_send_cmd_data(network_cmd_data *data)
+#endif
 {
+	MONITOR_EXIT_MARK(trace, command);
 	if (data == NULL)
 	{
 		return true;
@@ -1108,16 +1183,30 @@ bool network_send_cmd_data(network_cmd_data *data)
 	char package[68];
 	memcpy(package, nework_get_package_head(ETH_P_CMD), 60);
 	network_cmd_code_get(data, &package[60]);
+	MONITOR_EXIT_MARK(trace, packet);
 
 	ak_thread_mutex_lock(&network_device_mutex);
-	if (sendto(cmd_send_fd, package, sizeof(package), 0, (struct sockaddr *)&nework_local_sockaddr_ll, sizeof(nework_local_sockaddr_ll)) < 0)
+	MONITOR_EXIT_MARK(trace, locked);
+	ssize_t sent = sendto(cmd_send_fd, package, sizeof(package), 0,
+		(struct sockaddr *)&nework_local_sockaddr_ll, sizeof(nework_local_sockaddr_ll));
+	MONITOR_EXIT_MARK(trace, sent);
+	if (sent < 0)
 	{
 		perror("sendto fail ");
 	}
 	ak_thread_mutex_unlock(&network_device_mutex);
+	MONITOR_EXIT_MARK(trace, unlocked);
 	ak_sleep_ms(1);
+	MONITOR_EXIT_MARK(trace, slept);
 	return true;
 }
+
+#if PERF_TRACE_VERBOSE
+bool network_send_cmd_data(network_cmd_data *data)
+{
+	return network_send_cmd_data_traced(data, NULL);
+}
+#endif
 
 extern int upgrade_pack_len_get(void);
 static void network_upgradecmd_code_get(network_upgradecmd_data *src, char *dst)

@@ -91,6 +91,11 @@ typedef struct {
 
 LV_ATTRIBUTE_FAST_MEM void lv_draw_rect_dsc_init(lv_draw_rect_dsc_t * dsc);
 
+#if LV_USE_PATTERN && LV_IMG_CACHE_DEF_SIZE
+/** Opt in one static ROM descriptor while its owner permits reuse. Pass NULLs on page exit. */
+void _lv_draw_rect_set_cached_pattern(const void * src, bool (*is_active)(void));
+#endif
+
 //! @endcond
 
 /**

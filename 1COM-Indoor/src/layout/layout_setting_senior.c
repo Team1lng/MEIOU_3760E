@@ -97,7 +97,7 @@ static void senior_set_msgbox_task(lv_task_t *task_t)
 	{
 		static bool Format_suc = false;
 
-		if (Format_suc == false && is_sdcard_insert())
+		if (Format_suc == false && is_sdcard_insert() && !sdcard_is_scanning())
 		{
 			start_format_sd_card(1);
 			while (format_sd_card_status() && is_sdcard_insert())
@@ -283,6 +283,8 @@ static void window_Formattting_SD_disk_yse_btn_up(lv_obj_t *obj)
 	{
 		lv_obj_del(window_cont);
 	}
+	if (sdcard_is_scanning())
+		return;
 	msgbox_type = 1;
 	senior_set_msgbox_create(is_sdcard_insert() ? text_str(STR_FORMATING) : text_str(STR_NO_SD_CARD));
 }

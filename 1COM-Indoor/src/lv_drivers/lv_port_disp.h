@@ -18,6 +18,7 @@ extern "C"
  *      INCLUDES
  *********************/
 #include "../lvgl/lvgl.h"
+#include <time.h>
 
 	/*********************
 	 *      DEFINES
@@ -34,7 +35,12 @@ extern "C"
 	/**********************
 	 *      MACROS
 	 **********************/
-	extern void lv_port_disp_init(void);
+	extern bool lv_port_disp_init(void);
+	/* True after the current layout's completed GUI flush is flipped to the panel. */
+	extern bool disp_layout_first_flip_done(void);
+	/* evdev uses monotonic timestamps when available, realtime on older kernels.
+	 * 0 before navigation begins, -1 while the new layout is not yet visible. */
+	extern int64_t disp_layout_first_flip_us(clockid_t clock_id);
 
 	extern void gui_draw_area_set(const lv_area_t *area_t, int count);
 
@@ -46,9 +52,8 @@ extern "C"
 	
 	extern bool system_bg_loading(rom_bin_info *info,bool extern_src);
 
-	extern unsigned long system_bg_phyaddres_get(void);
-
-	extern bool system_bg_data_backup(void);
+	struct ak_vdec_frame;
+	extern bool system_bg_draw_frame(const struct ak_vdec_frame *frame, int x, int y, int w, int h);
 
 	extern bool system_bg_fill_color(unsigned int color, int x, int y, int w, int h);
 

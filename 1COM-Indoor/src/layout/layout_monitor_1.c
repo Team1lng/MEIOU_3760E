@@ -36,7 +36,6 @@ static void monitor_1_door1_btn_up(lv_obj_t *obj)
 	{
 		return;
 	}
-	system_bg_data_backup();			// 背景颜色恢复
 	monitor_channel_set(MON_CH_DOOR_1); // 通道选择 手动进入就是DOOR1
 
 	audio_talk_ctrl ctrl = {{DEVICE_OUTDOOR_1}, (OPERATION_OPTION(AUDIO_SEND_EN) | OPERATION_OPTION(AUDIO_RECEIVE_EN)), AI_AO_C, true, false, user_data_get()->door1.talk_volume * VOLUME_INTERVAL + VOLUME_MIN};
@@ -63,7 +62,6 @@ static void monitor_1_door2_btn_up(lv_obj_t *obj)
 	{
 		return;
 	}
-	system_bg_data_backup(); // 背景颜色恢复
 	if (user_data_get()->door2.enable_sw)
 	{
 		monitor_channel_set(MON_CH_DOOR_2); // 通道选择 手动进入就是DOOR2
@@ -93,7 +91,6 @@ static void monitor_1_camera1_btn_up(lv_obj_t *obj)
 	{
 		return;
 	}
-	system_bg_data_backup(); // 背景颜色恢复
 	if (user_data_get()->camera1.enable)
 	{
 		monitor_channel_set(MON_CH_CCTV_1); //
@@ -120,7 +117,6 @@ static void monitor_1_camera2_btn_up(lv_obj_t *obj)
 		return;
 	}
 
-	system_bg_data_backup(); // 背景颜色恢复
 
 	if (user_data_get()->camera2.enable)
 	{

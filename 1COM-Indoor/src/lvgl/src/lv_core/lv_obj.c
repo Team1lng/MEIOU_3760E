@@ -7,6 +7,7 @@
  *      INCLUDES
  *********************/
 #include "lv_obj.h"
+#include "../../../lv_drivers/monitor_button_draw_trace.h"
 #include "lv_indev.h"
 #include "lv_refr.h"
 #include "lv_group.h"
@@ -30,6 +31,9 @@
 #include <unistd.h>
 #include <fcntl.h>
 #include <stdlib.h>
+#include <limits.h>
+#include <pthread.h>
+#include <sys/mman.h>
 
 #include "../../../layout/resource/rom.h"
 
@@ -185,47 +189,81 @@ static const void *event_act_data;
  *   GLOBAL FUNCTIONS
  **********************/
 static unsigned int rom_bin_size = 0;
-const unsigned char *get_rom_bin_base(void)
+static const unsigned char *rom_bin_base = NULL;
+static pthread_mutex_t rom_bin_mutex = PTHREAD_MUTEX_INITIALIZER;
+
+/* Called with rom_bin_mutex held. Images and fonts borrow this mapping for
+ * the process lifetime, just as they previously borrowed the heap copy. */
+static void rom_bin_load_locked(void)
 {
-    static unsigned char *rom_bin_base = NULL;
-    if (rom_bin_base == NULL)
+    if (rom_bin_base != NULL)
     {
-        struct stat statbuf;
-        char file_path[32];
-        memset(file_path, 0, sizeof(file_path));
-        if (access(ROM_BIN_PATH, F_OK) == 0)
-        {
-            sprintf(file_path, "%s", ROM_BIN_PATH);
-        }
-        else
-        {
-            sprintf(file_path, "%s", ROM_BIN_TEMP_PATH);
-        }
-
-        int ret = stat(file_path, &statbuf); // 调用stat函数
-        if (ret != 0)
-        {
-            LV_LOG_ERROR("get %s fail,ROM_BIN_PATH:%s\n", file_path, ROM_BIN_PATH);
-            return NULL;
-        }
-
-        int fd = open(file_path, O_RDONLY | O_CREAT);
-        if (fd < 0)
-        {
-            LV_LOG_ERROR("rom bin base addres fail:%s,%s\n", file_path, ROM_BIN_PATH);
-            return NULL;
-        }
-        rom_bin_size = statbuf.st_size;
-        rom_bin_base = (unsigned char *)malloc(rom_bin_size);
-
-        read(fd, rom_bin_base, statbuf.st_size);
+        return;
     }
 
-    return rom_bin_base;
+    const char *file_path = access(ROM_BIN_PATH, F_OK) == 0 ? ROM_BIN_PATH : ROM_BIN_TEMP_PATH;
+    /* A mistaken FIFO path must not block before fstat can reject its type. */
+    int fd = open(file_path, O_RDONLY | O_CLOEXEC | O_NONBLOCK);
+    if (fd < 0)
+    {
+        LV_LOG_ERROR("Unable to open resource package: %s", file_path);
+        return;
+    }
+
+    struct stat info;
+    if (fstat(fd, &info) != 0 || !S_ISREG(info.st_mode) || info.st_size <= 0 ||
+        (uintmax_t)info.st_size > UINT_MAX)
+    {
+        close(fd);
+        LV_LOG_ERROR("Invalid resource package: %s", file_path);
+        return;
+    }
+
+    size_t size = (size_t)info.st_size;
+    void *mapping = mmap(NULL, size, PROT_READ, MAP_PRIVATE, fd, 0);
+    close(fd);
+    if (mapping == MAP_FAILED)
+    {
+        LV_LOG_ERROR("Unable to map resource package: %s", file_path);
+        return;
+    }
+
+    /* Pay the first-read cost at initialization, rather than on a later page
+     * transition. Advice is optional; touching each page also prefaults it. */
+    (void)madvise(mapping, size, MADV_WILLNEED);
+    long configured_page_size = sysconf(_SC_PAGESIZE);
+    size_t page_size = configured_page_size > 0 ? (size_t)configured_page_size : 4096U;
+    const volatile unsigned char *pages = mapping;
+    volatile unsigned char warm = 0;
+    for (size_t offset = 0; offset < size;)
+    {
+        warm ^= pages[offset];
+        if (size - offset <= page_size) break;
+        offset += page_size;
+    }
+    (void)warm;
+
+    rom_bin_size = (unsigned int)size;
+    rom_bin_base = mapping;
 }
+
+const unsigned char *get_rom_bin_base(void)
+{
+    pthread_mutex_lock(&rom_bin_mutex);
+    rom_bin_load_locked();
+    const unsigned char *base = rom_bin_base;
+    pthread_mutex_unlock(&rom_bin_mutex);
+    return base;
+}
+
 unsigned int get_rom_bin_size(void)
 {
-    return rom_bin_size;
+    /* C does not specify argument evaluation order in lv_png_init(base, size). */
+    pthread_mutex_lock(&rom_bin_mutex);
+    rom_bin_load_locked();
+    unsigned int size = rom_bin_size;
+    pthread_mutex_unlock(&rom_bin_mutex);
+    return size;
 }
 
 /**
@@ -3700,6 +3738,9 @@ lv_res_t lv_obj_handle_get_type_signal(lv_obj_type_t *buf, const char *name)
  */
 void lv_obj_init_draw_rect_dsc(lv_obj_t *obj, uint8_t part, lv_draw_rect_dsc_t *draw_dsc)
 {
+#if PERF_TRACE_VERBOSE
+    struct monitor_main_draw *trace = monitor_button_main_lookup(draw_dsc, BUTTON_STYLE_BASE);
+#endif
     draw_dsc->radius = lv_obj_get_style_radius(obj, part);
     draw_dsc->base_dir = obj->base_dir;
 #if LV_USE_OPA_SCALE
@@ -3715,6 +3756,7 @@ void lv_obj_init_draw_rect_dsc(lv_obj_t *obj, uint8_t part, lv_draw_rect_dsc_t *
     }
 #endif
 
+    MONITOR_BUTTON_PHASE(trace, BUTTON_STYLE_BG);
     if (draw_dsc->bg_opa != LV_OPA_TRANSP)
     {
         draw_dsc->bg_opa = lv_obj_get_style_bg_opa(obj, part);
@@ -3735,6 +3777,7 @@ void lv_obj_init_draw_rect_dsc(lv_obj_t *obj, uint8_t part, lv_draw_rect_dsc_t *
         }
     }
 
+    MONITOR_BUTTON_PHASE(trace, BUTTON_STYLE_BORDER);
     draw_dsc->border_width = lv_obj_get_style_border_width(obj, part);
     if (draw_dsc->border_width)
     {
@@ -3753,6 +3796,7 @@ void lv_obj_init_draw_rect_dsc(lv_obj_t *obj, uint8_t part, lv_draw_rect_dsc_t *
     }
 
 #if LV_USE_OUTLINE
+    MONITOR_BUTTON_PHASE(trace, BUTTON_STYLE_OUTLINE);
     draw_dsc->outline_width = lv_obj_get_style_outline_width(obj, part);
     if (draw_dsc->outline_width)
     {
@@ -3772,6 +3816,7 @@ void lv_obj_init_draw_rect_dsc(lv_obj_t *obj, uint8_t part, lv_draw_rect_dsc_t *
 #endif
 
 #if LV_USE_PATTERN
+    MONITOR_BUTTON_PHASE(trace, BUTTON_STYLE_PATTERN);
     draw_dsc->pattern_image = lv_obj_get_style_pattern_image(obj, part);
 
     if (draw_dsc->pattern_image)
@@ -3802,6 +3847,7 @@ void lv_obj_init_draw_rect_dsc(lv_obj_t *obj, uint8_t part, lv_draw_rect_dsc_t *
 #endif
 
 #if LV_USE_SHADOW
+    MONITOR_BUTTON_PHASE(trace, BUTTON_STYLE_SHADOW);
     draw_dsc->shadow_width = lv_obj_get_style_shadow_width(obj, part);
     if (draw_dsc->shadow_width)
     {
@@ -3823,6 +3869,7 @@ void lv_obj_init_draw_rect_dsc(lv_obj_t *obj, uint8_t part, lv_draw_rect_dsc_t *
 #endif
 
 #if LV_USE_VALUE_STR
+    MONITOR_BUTTON_PHASE(trace, BUTTON_STYLE_VALUE);
     draw_dsc->value_str = lv_obj_get_style_value_str(obj, part);
     if (draw_dsc->value_str)
     {
@@ -3847,6 +3894,7 @@ void lv_obj_init_draw_rect_dsc(lv_obj_t *obj, uint8_t part, lv_draw_rect_dsc_t *
 #endif
 
 #if LV_USE_OPA_SCALE
+    MONITOR_BUTTON_PHASE(trace, BUTTON_STYLE_SCALE);
     if (opa_scale < LV_OPA_MAX)
     {
         draw_dsc->bg_opa = (uint16_t)((uint16_t)draw_dsc->bg_opa * opa_scale) >> 8;
@@ -4290,15 +4338,21 @@ static lv_design_res_t lv_obj_design(lv_obj_t *obj, const lv_area_t *clip_area, 
 
         lv_draw_rect_dsc_t draw_dsc;
 
+#if PERF_TRACE_VERBOSE
+        struct monitor_main_draw *trace = monitor_button_main_bind(obj, &draw_dsc);
+#endif
         lv_draw_rect_dsc_init(&draw_dsc);
+        MONITOR_BUTTON_PHASE(trace, BUTTON_BORDER_POST);
         /*If the border is drawn later disable loading its properties*/
         if (lv_obj_get_style_border_post(obj, LV_OBJ_PART_MAIN))
         {
             draw_dsc.border_post = 1;
         }
 
+        MONITOR_BUTTON_PHASE(trace, BUTTON_STYLE_BASE);
         lv_obj_init_draw_rect_dsc(obj, LV_OBJ_PART_MAIN, &draw_dsc);
 
+        MONITOR_BUTTON_PHASE(trace, BUTTON_COORDS);
         lv_coord_t w = lv_obj_get_style_transform_width(obj, LV_OBJ_PART_MAIN);
         lv_coord_t h = lv_obj_get_style_transform_height(obj, LV_OBJ_PART_MAIN);
         lv_area_t coords;
@@ -4309,7 +4363,9 @@ static lv_design_res_t lv_obj_design(lv_obj_t *obj, const lv_area_t *clip_area, 
         coords.y2 += h;
 
         // printf("%s obj :%p     base_dir:%d\n",__func__,obj,obj->base_dir);
+        MONITOR_BUTTON_PHASE(trace, BUTTON_RECT_OTHER);
         lv_draw_rect(&coords, clip_area, &draw_dsc);
+        MONITOR_BUTTON_PHASE(trace, BUTTON_CORNER);
         if (lv_obj_get_style_clip_corner(obj, LV_OBJ_PART_MAIN))
         {
             lv_draw_mask_radius_param_t *mp = _lv_mem_buf_get(sizeof(lv_draw_mask_radius_param_t));
@@ -4333,6 +4389,9 @@ static lv_design_res_t lv_obj_design(lv_obj_t *obj, const lv_area_t *clip_area, 
             /*Add the mask and use `obj+8` as custom id. Don't use `obj` directly because it might be used by the user*/
             lv_draw_mask_add(mp, obj + 8);
         }
+#if PERF_TRACE_VERBOSE
+        monitor_button_main_unbind(trace);
+#endif
     }
     else if (mode == LV_DESIGN_DRAW_POST)
     {

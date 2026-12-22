@@ -249,6 +249,11 @@ typedef void * lv_fs_drv_user_data_t;
  * Set it to 0 to disable caching */
 #define LV_IMG_CACHE_DEF_SIZE     40//32
 
+/*Maximum retained allocation capacity of decoded image pixels.*/
+#ifndef LV_IMG_CACHE_MAX_BYTES
+#define LV_IMG_CACHE_MAX_BYTES    (4U * 1024U * 1024U)
+#endif
+
 /*Declare the type of the user data of image decoder (can be e.g. `void *`, `int`, `struct`)*/
 typedef void * lv_img_decoder_user_data_t;
 

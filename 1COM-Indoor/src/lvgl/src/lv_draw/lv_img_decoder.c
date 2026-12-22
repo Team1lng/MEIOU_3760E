@@ -7,6 +7,7 @@
  *      INCLUDES
  *********************/
 #include "lv_img_decoder.h"
+#include "../../../lv_drivers/monitor_button_draw_trace.h"
 #include "../lv_misc/lv_debug.h"
 #include "../lv_draw/lv_draw_img.h"
 #include "../lv_misc/lv_ll.h"
@@ -86,6 +87,9 @@ void _lv_img_decoder_init(void)
  */
 lv_res_t lv_img_decoder_get_info(const char *src, lv_img_header_t *header)
 {
+#if PERF_TRACE_VERBOSE
+	struct monitor_header_query *query = monitor_header_dispatch(src, header);
+#endif
 	_lv_memset_00(header, sizeof(lv_img_header_t));
 
 	lv_res_t res = LV_RES_INV;
@@ -94,12 +98,19 @@ lv_res_t lv_img_decoder_get_info(const char *src, lv_img_header_t *header)
 	{
 		if (d->info_cb)
 		{
+#if PERF_TRACE_VERBOSE
+			if (query) monitor_header_callback_begin(query, d);
+#endif
 			res = d->info_cb(d, src, header);
+#if PERF_TRACE_VERBOSE
+			if (query) monitor_header_callback_end(query, res);
+#endif
 			if (res == LV_RES_OK)
 				break;
 		}
 	}
 
+	MONITOR_HEADER_PHASE(query, HEADER_RETURN);
 	return res;
 }
 

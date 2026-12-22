@@ -1,11 +1,15 @@
 #include "layout_define.h"
+#include "ak_drv_wdt.h"
+#include "monitor_exit_trace.h"
 static void motion_detect_func(unsigned long arg1, unsigned long arg2);
 static void monitor_video_mode_close(void);
 static void motion_2_head_create(void);
 static void standby_obj_disable(void);
 static void motion_channel_label_display(void);
 static void custom_music_play_stop(void);
-static void standby_shortcat_disable(void);
+static void standby_shortcuts_hide(void);
+static void standby_status_disable(void);
+extern void gui_raw_clear(void);
 
 bool motion_record_mode_temp = false;
 extern bool wifi_control;
@@ -96,6 +100,59 @@ static rom_bin_info info1_gate1 = rom_bin_info_get(ROM_RES_STANDY_INDOOR_LOCK_FO
 static rom_bin_info info_mailbox = rom_bin_info_get(ROM_RES_STANDY_MAILBOX1_PNG);
 #endif
 
+/* R36: keep standby clock/icon resources warm while the monitor page is
+ * active, so a long monitor stay does not leave them cold for exit. */
+void standby_resource_prewarm(void)
+{
+	static const uint32_t clock_glyphs[] = {
+		'0', '1', '2', '3', '4', '5', '6', '7', '8', '9', ':', 0
+	};
+	static const uint32_t date_glyphs[] = {
+		'0', '1', '2', '3', '4', '5', '6', '7', '8', '9', '-', '/', 0
+	};
+	static const uint32_t weather_glyphs[] = {
+		'0', '1', '2', '3', '4', '5', '6', '7', '8', '9', '-', ' ', '~', 0x2103, 0
+	};
+	const lv_font_t *fonts[] = {FONT_SIZE_L(100), FONT_SIZE_L(28), FONT_SIZE_L(60)};
+	const uint32_t *sets[] = {clock_glyphs, date_glyphs, weather_glyphs};
+	for (unsigned i = 0; i < sizeof(fonts) / sizeof(fonts[0]); ++i) {
+		const lv_font_t *font = fonts[i];
+		if (!font)
+			continue;
+		for (const uint32_t *ch = sets[i]; *ch; ++ch) {
+			lv_font_glyph_dsc_t glyph;
+			(void)lv_font_get_glyph_dsc(font, &glyph, *ch, 0);
+		}
+	}
+
+	static rom_bin_info tip = rom_bin_info_get(ROM_RES_STANDY_TIP_PNG);
+	static rom_bin_info door1 = rom_bin_info_get(ROM_RES_NO_DOOR1_PNG);
+	static rom_bin_info door2 = rom_bin_info_get(ROM_RES_NO_DOOR2_PNG);
+	static rom_bin_info tuya = rom_bin_info_get(ROM_RES_TUYA_REGISTER_PNG);
+	static rom_bin_info wifi = rom_bin_info_get(ROM_RES_SETTING_WIFI_3_PNG);
+	const rom_bin_info *images[] = {
+		&info_monitor, &info1_monitor,
+		&info_call, &info1_call,
+		&info_msg, &info1_msg,
+		&info_motion, &info1_motion,
+		&tip, &door1, &door2, &tuya, &wifi,
+#ifdef MAILBOX_MODULE_EN
+		&info_mailbox,
+#endif
+	};
+	lv_draw_img_dsc_t img_dsc;
+	lv_draw_img_dsc_init(&img_dsc);
+	for (unsigned i = 0; i < sizeof(images) / sizeof(images[0]); ++i) {
+#if !LV_MEM_CUSTOM && LV_USE_ASSERT_MEM
+		lv_mem_monitor_t memory;
+		lv_mem_monitor(&memory);
+		if (memory.free_biggest_size < sizeof(rom_bin_info))
+			break;
+#endif
+		(void)_lv_img_cache_open(images[i], img_dsc.recolor);
+	}
+}
+
 extern void carr_record_way_set(media_type way);
 
 extern bool backlight_status_get(void);
@@ -113,6 +170,7 @@ void standby_black_screen(bool black)
 	lv_obj_t *black_screen_obj = NULL;
 	if (black)
 	{
+		standby_status_disable();
 		if (lv_obj_get_child_form_id(lv_scr_act(), BLACK_SCREEN) == NULL)
 		{
 			Debug("!!!!!!!!!!!\n\n");
@@ -126,7 +184,6 @@ void standby_black_screen(bool black)
 			lv_obj_set_style_local_bg_opa(black_screen_obj, LV_CONT_PART_MAIN, LV_STATE_DEFAULT, LV_OPA_100);
 			lv_obj_set_style_local_bg_color(black_screen_obj, LV_CONT_PART_MAIN, LV_STATE_DEFAULT, lv_color_hex(0x0));
 		}
-		dev_info_status_callback(0, 0);
 	}
 	else
 	{
@@ -150,6 +207,7 @@ void standby_bg_disable(void)
 	// system_bg_fill_color(0xff002538,0,0,1024,600);
 	lv_disp_set_bg_opa(lv_disp_get_default(), LV_OPA_TRANSP);
 }
+
 void tuya_event_motion_proc(unsigned long arg1, unsigned long arg2)
 {
 	static bool is_tuya_talking = false;
@@ -298,10 +356,8 @@ void tuya_event_motion_proc(unsigned long arg1, unsigned long arg2)
 	/*MQTT 掉线*/
 	case TUYA_EVENT_MQTT_OFFLINE:
 	{
-		// if (user_data_get()->wifi.wifi_connect_flag)
-		// {
-		// 	system("/app/app/hi3881_reload.sh");
-		// }
+		if (Wlan0UsesRtl8188())
+			wifi_recover(true);
 	}
 	break;
 	default:
@@ -329,6 +385,7 @@ void standby_weather_widgets_hidden(bool hidden)
  * @date   2022-12-15 10:16
  * @author xiaole
  **************************************************************************/
+static void standby_clock_cont_layout(void);
 void home_time_date_weather_widgets_refresh(void);
 void standby_weather_widgets_create(void)
 {
@@ -404,6 +461,7 @@ void standby_weather_widgets_create(void)
  **************************************************************************/
 void home_time_date_weather_widgets_refresh(void)
 {
+	standby_clock_cont_layout();
 	if (tuya_weather_get()->condition == 0)
 	{
 		return;
@@ -811,11 +869,19 @@ static void standby_analog_create(void)
 }
 */
 bool get_outdoor_talk_state(MONITOR_CH ch);
+static bool standby_home_blocked(void)
+{
+	return tuya_monitor_state_get() || outdoor_busy_blocks_home(DEVICE_OUTDOOR_1) ||
+		outdoor_busy_blocks_home(DEVICE_OUTDOOR_2);
+}
+
 static void standby_click_up(lv_obj_t *obj)
 {
 
-	Debug("==================>>>>:%d  %d\n\n\n", tuya_monitor_state_get(), get_outdoor_talk_state(MON_CH_DOOR_1));
-	if (get_outdoor_talk_state(MON_CH_DOOR_1) || get_outdoor_talk_state(MON_CH_DOOR_2) || tuya_monitor_state_get())
+	bool blocked = standby_home_blocked();
+	Debug("tuya=%d door1=%d door2=%d home_blocked=%d\n", tuya_monitor_state_get(),
+	      get_outdoor_talk_state(MON_CH_DOOR_1), get_outdoor_talk_state(MON_CH_DOOR_2), blocked);
+	if (blocked)
 	{
 		return;
 	}
@@ -835,7 +901,6 @@ static void standby_click_up(lv_obj_t *obj)
 
 static lv_task_t *standby_timer_ptask = NULL;
 static lv_obj_t *time_obj_group[4] = {NULL};
-static bool MAOHAO_HIDE = true;
 typedef enum time_module_list
 {
 	HOUR_FOUMAT,
@@ -870,105 +935,114 @@ typedef enum time_module_list
 	{386, 175, 275, 140},            \
 };
 #endif
-static void standby_time_display(struct tm *time)
+
+static lv_obj_t *standby_clock_cont = NULL;
+
+#ifdef MEIOU_VERSION
+/* 天气数据晚到时重新对齐时钟，避免与天气控件重叠。 */
+static void standby_clock_cont_layout(void)
 {
-	// rom_bin_info time_res_group[10] = {rom_bin_info_get(ROM_RES_STANDY_TIME_0_PNG), rom_bin_info_get(ROM_RES_STANDY_TIME_1_PNG), rom_bin_info_get(ROM_RES_STANDY_TIME_2_PNG), rom_bin_info_get(ROM_RES_STANDY_TIME_3_PNG), rom_bin_info_get(ROM_RES_STANDY_TIME_4_PNG), rom_bin_info_get(ROM_RES_STANDY_TIME_5_PNG), rom_bin_info_get(ROM_RES_STANDY_TIME_6_PNG), rom_bin_info_get(ROM_RES_STANDY_TIME_7_PNG), rom_bin_info_get(ROM_RES_STANDY_TIME_8_PNG), rom_bin_info_get(ROM_RES_STANDY_TIME_9_PNG)};
-
-	char time_str[8] = {0};
-
-	memset(time_str, 0, sizeof(time_str));
-	sprintf(time_str, "%02d", time->tm_hour);
-	lv_label_set_text(time_obj_group[HOUR_FOUMAT], time_str);
-
-	memset(time_str, 0, sizeof(time_str));
-	sprintf(time_str, "%02d", time->tm_min);
-	lv_label_set_text(time_obj_group[MIN_FOUMAT], time_str);
-
-#if defined(MEIOU_VERSION)
-	lv_obj_set_style_local_text_font(time_obj_group[HOUR_FOUMAT], LV_OBJ_PART_MAIN, LV_STATE_DEFAULT, FONT_SIZE_L(100));
-	lv_obj_set_style_local_text_font(time_obj_group[MIN_FOUMAT], LV_OBJ_PART_MAIN, LV_STATE_DEFAULT, FONT_SIZE_L(100));
-#else
-	lv_obj_set_style_local_text_font(time_obj_group[HOUR_FOUMAT], LV_OBJ_PART_MAIN, LV_STATE_DEFAULT, FONT_SIZE_L(42));
-	lv_obj_set_style_local_text_font(time_obj_group[MIN_FOUMAT], LV_OBJ_PART_MAIN, LV_STATE_DEFAULT, FONT_SIZE_L(42));
-
+	lv_obj_t *cont = standby_clock_cont;
+	if (cont == NULL)
+		return;
+	Controls_location coordinate[] = DATA_TIME_COORDINATE_INIT;
+	Controls_location *module_coordinate = coordinate;
+	Controls_location coordinate2[] = DATA_TIME_COORDINATE_INIT2;
+	if (tuya_weather_get()->condition == 0)
+		module_coordinate = coordinate2;
+	lv_obj_set_pos(cont, module_coordinate[TIME_TOUCH].x, module_coordinate[TIME_TOUCH].y);
+	lv_obj_set_size(cont, module_coordinate[TIME_TOUCH].width, module_coordinate[TIME_TOUCH].high);
+	lv_obj_invalidate(cont);
+}
 #endif
+
+static void standby_time_label_set(time_module_list module, int value)
+{
+	char text[12];
+	snprintf(text, sizeof(text), "%02d", value);
+	lv_label_set_text(time_obj_group[module], text);
 }
 
 #include "tuya_ipc_stream_storage.h"
-static void syandby_punctuation_display(void)
-{
-	// rom_bin_info btn_info = rom_bin_info_get(ROM_RES_STANDY_TIME_MAOHAO_PNG);
-	if ((MAOHAO_HIDE = !MAOHAO_HIDE))
-	{
-		lv_obj_set_hidden(time_obj_group[PUNCTUATION], false);
-		lv_label_set_text(time_obj_group[PUNCTUATION], ":");
-	}
-	else
-	{
-		lv_obj_set_hidden(time_obj_group[PUNCTUATION], true);
-		lv_label_set_text(time_obj_group[PUNCTUATION], ":");
-	}
-#if defined(MEIOU_VERSION)
-	lv_obj_set_style_local_text_font(time_obj_group[PUNCTUATION], LV_OBJ_PART_MAIN, LV_STATE_DEFAULT, FONT_SIZE_L(100));
-#else
-	lv_obj_set_style_local_text_font(time_obj_group[PUNCTUATION], LV_OBJ_PART_MAIN, LV_STATE_DEFAULT, FONT_SIZE_L(42));
-#endif
-}
-
-static void standby_date_display(struct tm *tm)
+static void standby_date_display(const struct tm *tm, int date_format)
 {
 	char date_str[100] = {0};
 
-	if (user_data_get()->other.date_format == 0)
+	if (date_format == 0)
 	{
 		sprintf(date_str, "%04d-%02d-%02d", tm->tm_year + 1900, tm->tm_mon + 1, tm->tm_mday);
 	}
-	else if (user_data_get()->other.date_format == 1)
+	else if (date_format == 1)
 	{
 		sprintf(date_str, "%02d-%02d-%04d", tm->tm_mon + 1, tm->tm_mday, tm->tm_year + 1900);
 	}
-	else if (user_data_get()->other.date_format == 2)
+	else if (date_format == 2)
 	{
 		sprintf(date_str, "%02d-%02d-%04d", tm->tm_mday, tm->tm_mon + 1, tm->tm_year + 1900);
 	}
 
 	lv_label_set_text(time_obj_group[DATE_FOUMAT], date_str);
-#ifdef MEIOU_VERSION
-	lv_obj_set_style_local_text_font(time_obj_group[DATE_FOUMAT], LV_OBJ_PART_MAIN, LV_STATE_DEFAULT, FONT_SIZE_L(28));
-#endif
 }
+
+/* Clock diagnostics cover the initial render. */
+static perf_trace_stamp standby_clock_perf[10];
+static bool standby_clock_perf_valid;
+#ifdef MAILBOX_MODULE_EN
+static void mailbox_status_refresh(bool report_creation);
+static perf_trace_stamp standby_mailbox_perf[4];
+static bool standby_mailbox_perf_valid;
+#endif
 
 static void standby_time_display_task(struct _lv_task_t *task_t)
 {
-	// if(backlight_status_get() ==  false)
-	// {
-	// 	return;
-	// }
-
+	if (!task_t) standby_clock_perf[4] = perf_trace_now();
 	time_t seconds = time(NULL);
 	struct tm tm = {0};
 	static struct tm prev_tm = {0};
+	static int prev_date_format;
 	localtime_r(&seconds, &tm);
-	if (prev_tm.tm_mday != tm.tm_mday || task_t == NULL)
+	if (!task_t) standby_clock_perf[5] = perf_trace_now();
+	int date_format = user_data_get()->other.date_format;
+	if (!task_t || prev_date_format != date_format || prev_tm.tm_year != tm.tm_year ||
+	    prev_tm.tm_mon != tm.tm_mon || prev_tm.tm_mday != tm.tm_mday)
 	{
-		standby_date_display(&tm);
+		standby_date_display(&tm, date_format);
+		prev_date_format = date_format;
 	}
-	if (prev_tm.tm_min != tm.tm_min || task_t == NULL)
+	if (!task_t) standby_clock_perf[6] = perf_trace_now();
+	bool hour_changed = !task_t || prev_tm.tm_hour != tm.tm_hour;
+	bool minute_changed = !task_t || prev_tm.tm_min != tm.tm_min;
+	if (hour_changed || minute_changed)
 	{
-		// printf("%s======================>>%d\n",__func__,__LINE__);
-		standby_time_display(&tm);
+		if (hour_changed)
+			standby_time_label_set(HOUR_FOUMAT, tm.tm_hour);
+		if (minute_changed)
+			standby_time_label_set(MIN_FOUMAT, tm.tm_min);
+		if (!task_t) standby_clock_perf[7] = perf_trace_now();
+#if PERF_TRACE_VERBOSE
 		printf("[TIME_DRIFT] %04d-%02d-%02d %02d:%02d:%02d\n",
 		       tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday,
 		       tm.tm_hour, tm.tm_min, tm.tm_sec);
+#endif
 	}
-	syandby_punctuation_display();
+	if (!task_t) standby_clock_perf[8] = perf_trace_now();
+	lv_obj_t *colon = time_obj_group[PUNCTUATION];
+	lv_obj_set_hidden(colon, !task_t || !lv_obj_get_hidden(colon));
 	prev_tm = tm;
+	if (!task_t) standby_clock_perf[9] = perf_trace_now();
+
+#ifdef MAILBOX_MODULE_EN
+	/* The network count can change even when the UI event queue is full. */
+	if (task_t)
+		mailbox_status_refresh(true);
+#endif
 }
 
 static void standby_time_touch_up(lv_obj_t *obj)
 {
-	Debug("==================>>>>:%d\n\n\n", backlight_status_get());
-	if (get_outdoor_talk_state(MON_CH_DOOR_1) || get_outdoor_talk_state(MON_CH_DOOR_2) || tuya_monitor_state_get())
+	bool blocked = standby_home_blocked();
+	Debug("backlight=%d home_blocked=%d\n", backlight_status_get(), blocked);
+	if (blocked)
 	{
 		return;
 	}
@@ -988,10 +1062,10 @@ static void standby_time_touch_up(lv_obj_t *obj)
 
 static void standby_time_display_disable(void)
 {
-
-	for (int i = 0; i < 4; i++)
+	for (size_t i = 0; i < sizeof(time_obj_group) / sizeof(*time_obj_group); i++)
 	{
-		lv_obj_set_hidden(time_obj_group[i], true);
+		if (time_obj_group[i])
+			lv_obj_set_hidden(time_obj_group[i], true);
 	}
 	if (standby_timer_ptask != NULL)
 	{
@@ -999,18 +1073,18 @@ static void standby_time_display_disable(void)
 	}
 	standby_timer_ptask = NULL;
 
-	dev_info_status_callback(0, 0);
+	standby_status_disable();
 }
 
 static void standby_time_display_create(void)
 {
+	standby_clock_perf[0] = perf_trace_now();
+	standby_clock_perf_valid = true;
 	if (standby_timer_ptask != NULL)
 	{
 		lv_task_del(standby_timer_ptask);
 		standby_timer_ptask = NULL;
 	}
-
-	MAOHAO_HIDE = true;
 
 	Controls_location *module_coordinate = NULL;
 
@@ -1028,6 +1102,7 @@ static void standby_time_display_create(void)
 	}
 
 	lv_obj_t *cont = lv_cont_create(lv_scr_act(), NULL);
+	standby_clock_cont = cont;
 	lv_obj_set_pos(cont, module_coordinate[TIME_TOUCH].x, module_coordinate[TIME_TOUCH].y);
 	lv_obj_set_size(cont, module_coordinate[TIME_TOUCH].width, module_coordinate[TIME_TOUCH].high);
 	static btn_data btn_data = btn_data_up_create(standby_time_touch_up);
@@ -1035,6 +1110,9 @@ static void standby_time_display_create(void)
 	btn_touch_event_listen(cont);
 
 	time_obj_group[HOUR_FOUMAT] = lv_label_create(cont, NULL);
+	/* The minute and colon labels copy this template. Clear the default text
+	 * before applying the clock font so its glyphs are only used for the clock. */
+	lv_label_set_text_static(time_obj_group[HOUR_FOUMAT], "");
 	lv_obj_set_pos(time_obj_group[HOUR_FOUMAT], module_coordinate[HOUR_FOUMAT].x, module_coordinate[HOUR_FOUMAT].y);
 	lv_obj_set_size(time_obj_group[HOUR_FOUMAT], module_coordinate[HOUR_FOUMAT].width, module_coordinate[HOUR_FOUMAT].high);
 
@@ -1046,13 +1124,31 @@ static void standby_time_display_create(void)
 	lv_obj_set_x(time_obj_group[MIN_FOUMAT], module_coordinate[MIN_FOUMAT].x);
 
 	time_obj_group[DATE_FOUMAT] = lv_label_create(cont, NULL);
+#ifdef MEIOU_VERSION
+	lv_label_set_text_static(time_obj_group[DATE_FOUMAT], "");
+#endif
 	lv_label_set_long_mode(time_obj_group[DATE_FOUMAT], LV_LABEL_LONG_CROP);
 	lv_obj_set_pos(time_obj_group[DATE_FOUMAT], module_coordinate[DATE_FOUMAT].x, module_coordinate[DATE_FOUMAT].y);
 	lv_obj_set_size(time_obj_group[DATE_FOUMAT], module_coordinate[DATE_FOUMAT].width, module_coordinate[DATE_FOUMAT].high);
 	lv_label_set_align(time_obj_group[DATE_FOUMAT], LV_LABEL_ALIGN_CENTER);
 
-	standby_timer_ptask = lv_task_create(standby_time_display_task, 1000, LV_TASK_PRIO_LOWEST, standby_timer_ptask);
-	lv_task_ready(standby_timer_ptask);
+	standby_clock_perf[1] = perf_trace_now();
+#ifdef MEIOU_VERSION
+	const lv_font_t *clock_font = FONT_SIZE_L(100);
+	lv_obj_set_style_local_text_font(time_obj_group[DATE_FOUMAT], LV_OBJ_PART_MAIN, LV_STATE_DEFAULT, FONT_SIZE_L(28));
+#else
+	const lv_font_t *clock_font = FONT_SIZE_L(42);
+#endif
+	lv_obj_set_style_local_text_font(time_obj_group[HOUR_FOUMAT], LV_OBJ_PART_MAIN, LV_STATE_DEFAULT, clock_font);
+	lv_obj_set_style_local_text_font(time_obj_group[MIN_FOUMAT], LV_OBJ_PART_MAIN, LV_STATE_DEFAULT, clock_font);
+	lv_obj_set_style_local_text_font(time_obj_group[PUNCTUATION], LV_OBJ_PART_MAIN, LV_STATE_DEFAULT, clock_font);
+	standby_clock_perf[2] = perf_trace_now();
+
+	lv_label_set_text_static(time_obj_group[PUNCTUATION], ":");
+	standby_clock_perf[3] = perf_trace_now();
+	standby_timer_ptask = lv_task_create(standby_time_display_task, 1000, LV_TASK_PRIO_LOWEST, NULL);
+	if (standby_timer_ptask)
+		lv_task_ready(standby_timer_ptask);
 	standby_time_display_task(NULL);
 }
 
@@ -1169,7 +1265,6 @@ static void standy_menu_btn_up(lv_obj_t *obj)
 	switch (obj->obj_id)
 	{
 	case MONITOR_MODULE:
-		system_bg_data_backup();			// 背景颜色恢复
 		monitor_channel_set(MON_CH_DOOR_1); // 通道选择 手动进入就是DOOR1
 
 		monitor_enter_way_set(MONITOR_ENTER_MANUAL);
@@ -1359,8 +1454,34 @@ static void standby_shorcut_refresh(void)
 	}
 }
 
+#if PERF_TRACE_VERBOSE
+/* UI only, from the start of the deferred task to its snapshot. The normal
+ * group constructor visits the container and then each button in ID order. */
+static struct {
+	bool active;
+	struct monitor_widget_cost cost;
+	perf_trace_stamp shortcuts[SHORTCUT_TOTAL + 2];
+} widget_perf;
+
+static void shortcut_mark(perf_trace_stamp *sum, perf_trace_stamp *last)
+{
+	if (widget_perf.active) {
+		perf_trace_stamp now = perf_trace_now();
+		monitor_trace_add_duration(sum, *last, now);
+		*last = now;
+	}
+}
+#endif
+
 static lv_obj_t *standy_shortcut_btn_create(user_obj *obj, media_type file_type, rom_bin_info *src_info, rom_bin_info *src_info1)
 {
+#if PERF_TRACE_VERBOSE
+	perf_trace_stamp last = {-1, -1};
+	if (widget_perf.active) {
+		++widget_perf.cost.buttons;
+		last = perf_trace_now();
+	}
+#endif
 	static btn_data btn_data = btn_data_create(NULL, standy_menu_btn_up, NULL);
 
 	int obj_x = SHORTCUT_KEY_X(obj->id);
@@ -1370,14 +1491,31 @@ static lv_obj_t *standy_shortcut_btn_create(user_obj *obj, media_type file_type,
 	lv_obj_t *imgbtn1 = lv_imgbtn_create(obj->parent->obj, NULL);
 	lv_obj_set_pos(imgbtn1, obj_x, obj->area.y);
 	lv_obj_set_size(imgbtn1, obj->area.width, obj->area.high);
+#if PERF_TRACE_VERBOSE
+	shortcut_mark(&widget_perf.cost.button, &last);
+#endif
 
+#if PERF_TRACE_VERBOSE && PERF_TRACE_EXIT_PHASE_USAGE
+	struct monitor_usage_point source_start;
+	if (widget_perf.active) monitor_usage_capture(&source_start, perf_trace_now());
+#endif
 	lv_imgbtn_set_src(imgbtn1, LV_BTN_STATE_RELEASED, src_info);
 	lv_obj_set_id(imgbtn1, obj->id);
 
 	lv_imgbtn_set_src(imgbtn1, LV_BTN_STATE_PRESSED, src_info1);
+#if PERF_TRACE_VERBOSE && PERF_TRACE_EXIT_PHASE_USAGE
+	if (widget_perf.active)
+		monitor_usage_cost_end(&widget_perf.cost.source_usage, &source_start, perf_trace_now());
+#endif
+#if PERF_TRACE_VERBOSE
+	shortcut_mark(&widget_perf.cost.sources, &last);
+#endif
 	imgbtn1->user_data = &btn_data;
 	lv_imgbtn_set_checkable(imgbtn1, true);
 	btn_touch_event_listen(imgbtn1);
+#if PERF_TRACE_VERBOSE
+	shortcut_mark(&widget_perf.cost.events, &last);
+#endif
 
 	if (FILE_TYPE_NONE != file_type)
 	{
@@ -1388,7 +1526,15 @@ static lv_obj_t *standy_shortcut_btn_create(user_obj *obj, media_type file_type,
 		lv_obj_set_size(img1, 40, 28);
 
 		char str[5] = {0};
+#if PERF_TRACE_VERBOSE
+		if (widget_perf.active)
+			++widget_perf.cost.badges;
+		shortcut_mark(&widget_perf.cost.badge, &last);
+#endif
 		int total = media_file_total_get(file_type, 1);
+#if PERF_TRACE_VERBOSE
+		shortcut_mark(&widget_perf.cost.count, &last);
+#endif
 		if (total < 99)
 		{
 			sprintf(str, "%d", total);
@@ -1405,10 +1551,14 @@ static lv_obj_t *standy_shortcut_btn_create(user_obj *obj, media_type file_type,
 		btn_data.user_data = label;
 
 		lv_obj_set_auto_realign(label, true);
+#if PERF_TRACE_VERBOSE
+		shortcut_mark(&widget_perf.cost.label, &last);
+#endif
 	}
-	else
-	{
-	}
+#if PERF_TRACE_VERBOSE
+	if (widget_perf.active && obj->id < SHORTCUT_TOTAL)
+		widget_perf.shortcuts[obj->id + 1] = last;
+#endif
 	return imgbtn1;
 }
 
@@ -1419,6 +1569,10 @@ static lv_obj_t *SHORTCUT_CONT_CREATE(user_obj *obj)
 	set_location(cont, obj->area.x, obj->area.y, obj->area.width, obj->area.high);
 #ifdef MEIOU_VERSION
 	lv_obj_set_style_local_bg_opa(cont, LV_LABEL_PART_MAIN, LV_STATE_DEFAULT, LV_OPA_60);
+#endif
+#if PERF_TRACE_VERBOSE
+	if (widget_perf.active)
+		widget_perf.shortcuts[SHORTCUT_CONT + 1] = perf_trace_now();
 #endif
 	return cont;
 }
@@ -1461,96 +1615,177 @@ static lv_obj_t *OUTDOOR2_LOCK_MODULE_CREATE(user_obj *obj)
 #endif
 
 #ifdef MAILBOX_MODULE_EN
-void mailbox_status_callback(unsigned long arg1, unsigned long arg2)
+static lv_obj_t *standby_mailbox;
+static bool standby_mailbox_active;
+
+static lv_obj_t *mailbox_status_create(void)
 {
+	standby_mailbox_perf[0] = perf_trace_now();
+	lv_obj_t *mailbox = lv_cont_create(lv_scr_act(), NULL);
+	if (!mailbox)
+		return NULL;
 
-	lv_obj_t *mailbox = NULL;
-	if ((mailbox = lv_obj_get_child_form_id(lv_scr_act(), 101)) != NULL)
+	lv_obj_set_pos(mailbox, 40, 14);
+	lv_obj_set_size(mailbox, 55, 35);
+	lv_obj_set_style_local_bg_opa(mailbox, LV_LINE_PART_MAIN, LV_STATE_DEFAULT, LV_OPA_0);
+	lv_obj_set_id(mailbox, 101);
+
+	lv_obj_t *image = lv_img_create(mailbox, NULL);
+	if (!image)
 	{
-		if (user_data_get()->door1.mailbox_num == 0)
-		{
-			lv_obj_set_hidden(mailbox, true);
-			return;
-		}
-		else
-		{
-			lv_obj_set_hidden(mailbox, false);
-		}
+		lv_obj_del(mailbox);
+		return NULL;
+	}
+	standby_mailbox_perf[1] = perf_trace_now();
+	lv_img_set_src(image, &info_mailbox);
+	standby_mailbox_perf[2] = perf_trace_now();
+	if (!lv_img_get_src(image))
+	{
+		lv_obj_del(mailbox);
+		return NULL;
+	}
+	lv_obj_set_pos(image, 0, 7);
+	lv_obj_set_size(image, 40, 28);
+	lv_obj_move_background(mailbox);
+	standby_mailbox_perf[3] = perf_trace_now();
+	standby_mailbox_perf_valid = true;
+	return mailbox;
+}
 
-		// lv_obj_t *mailbox_label = (lv_obj_t *)mailbox->user_data;
-		// if(mailbox_label)
-		// {
-		// 	char str[5] = {0};
-		// 	if(user_data_get()->door1.mailbox_num < 99)
-		// 	{
-		// 		sprintf(str, "%d",user_data_get()->door1.mailbox_num);
-		// 	}
-		// 	else
-		// 	{
-		// 		sprintf(str, "%s","99");
-		// 	}
-
-		// 	lv_label_set_text(mailbox_label, str);
-		// }
+static void standby_mailbox_perf_report(void)
+{
+	if (standby_mailbox_perf_valid)
+	{
+		const char *names[] = {"objects", "image", "state"};
+		monitor_exit_group("standby mailbox", names, standby_mailbox_perf, 3);
+		standby_mailbox_perf_valid = false;
 	}
 }
+
+static void mailbox_status_refresh(bool report_creation)
+{
+	if (!standby_mailbox_active)
+		return;
+
+	bool visible = __atomic_load_n(&user_data_get()->door1.mailbox_num, __ATOMIC_RELAXED) != 0;
+	if (standby_mailbox)
+	{
+		if (lv_obj_get_hidden(standby_mailbox) == visible)
+			lv_obj_set_hidden(standby_mailbox, !visible);
+	}
+	else if (visible)
+	{
+		standby_mailbox = mailbox_status_create();
+		if (report_creation && standby_mailbox)
+			standby_mailbox_perf_report();
+	}
+}
+
+static void mailbox_status_callback(unsigned long arg1, unsigned long arg2)
+{
+	mailbox_status_refresh(true);
+}
+
+static void mailbox_status_enable(void)
+{
+	standby_mailbox_active = true;
+	mailbox_status_event_register(mailbox_status_callback);
+	mailbox_status_refresh(false);
+}
+
 static void mailbox_status_disable(void)
 {
-	lv_obj_t *mailbox = NULL;
-	if ((mailbox = lv_obj_get_child_form_id(lv_scr_act(), 101)) != NULL)
-	{
-		{
-			mailbox_status_event_register(NULL);
-			lv_obj_set_hidden(mailbox, true);
-		}
-	}
-}
-static void mailbox_status_create(rom_bin_info *src_info)
-{
-	lv_obj_t *mailbox_cont = lv_cont_create(lv_scr_act(), NULL);
+	if (!standby_mailbox_active)
+		return;
 
-	lv_obj_set_pos(mailbox_cont, 40, 14);
-	lv_obj_set_size(mailbox_cont, 55, 35);
-	lv_obj_set_style_local_bg_opa(mailbox_cont, LV_LINE_PART_MAIN, LV_STATE_DEFAULT, LV_OPA_0);
-	lv_obj_set_id(mailbox_cont, 101);
-
-	lv_obj_t *imgbtn1 = lv_img_create(mailbox_cont, NULL);
-	lv_img_set_src(imgbtn1, src_info);
-	lv_obj_set_pos(imgbtn1, 0, 7);
-	lv_obj_set_size(imgbtn1, 40, 28);
-
-	{
-		mailbox_status_event_register(mailbox_status_callback);
-		// rom_bin_info info2 = rom_bin_info_get(ROM_RES_STANDY_TIP2_PNG);
-		// lv_obj_t * img1 = lv_img_create(mailbox_cont, NULL);
-		// lv_img_set_src(img1, &info2);
-		// lv_obj_set_pos(img1, 33,0);
-		// lv_obj_set_size(img1, 22, 16);
-
-		// char str[5] = {0};
-		// if(user_data_get()->door1.mailbox_num < 99)
-		// {
-		// 	sprintf(str, "%d",user_data_get()->door1.mailbox_num);
-		// }
-		// else
-		// {
-		// 	sprintf(str, "%s","99");
-		// }
-
-		// lv_obj_t * label = lv_label_create(mailbox_cont, NULL);
-		// lv_label_set_text(label, str);
-		// lv_obj_set_style_local_text_font(label, LV_LABEL_PART_MAIN, LV_STATE_DEFAULT, FONT_SIZE_L(16));
-		// lv_obj_align(label, img1, LV_ALIGN_CENTER, 0, 0);
-		// mailbox_cont->user_data = label;
-		// lv_obj_set_auto_realign(label, true);
-	}
-	Debug("%d\n", user_data_get()->door1.mailbox_num);
-	if (user_data_get()->door1.mailbox_num == 0)
-	{
-		lv_obj_set_hidden(mailbox_cont, true);
-	}
+	standby_mailbox_active = false;
+	mailbox_status_event_register(NULL);
+	if (standby_mailbox)
+		lv_obj_set_hidden(standby_mailbox, true);
+	standby_mailbox = NULL;
 }
 #endif
+
+static enum
+{
+	STANDBY_STATUS_INACTIVE,
+	STANDBY_STATUS_WAITING_FOR_FLIP,
+	STANDBY_STATUS_READY,
+} standby_status;
+static unsigned long standby_info_arg1;
+static unsigned long standby_info_arg2;
+
+static void standby_info_status_callback(unsigned long arg1, unsigned long arg2)
+{
+	if (standby_status == STANDBY_STATUS_WAITING_FOR_FLIP)
+	{
+		standby_info_arg1 = arg1;
+		standby_info_arg2 = arg2;
+	}
+	else if (standby_status == STANDBY_STATUS_READY)
+	{
+		if (arg1)
+			dev_info_status_callback(arg1, arg2);
+		else
+			dev_info_status_hide();
+	}
+}
+
+static void standby_status_enable(bool defer_until_flip)
+{
+	standby_info_arg1 = 1;
+	standby_info_arg2 = 0;
+	standby_status = defer_until_flip ? STANDBY_STATUS_WAITING_FOR_FLIP : STANDBY_STATUS_READY;
+	dev_info_status_event_register(standby_info_status_callback);
+	if (!defer_until_flip)
+		standby_info_status_callback(standby_info_arg1, standby_info_arg2);
+}
+
+static void standby_status_disable(void)
+{
+	if (standby_status != STANDBY_STATUS_INACTIVE)
+	{
+		bool ready = standby_status == STANDBY_STATUS_READY;
+		standby_status = STANDBY_STATUS_INACTIVE;
+		dev_info_status_event_register(NULL);
+		if (ready)
+			dev_info_status_hide();
+	}
+#ifdef MAILBOX_MODULE_EN
+	mailbox_status_disable();
+#endif
+}
+
+/* The UI event task polls after dispatching events and handling standby sleep. */
+void standby_status_refresh_after_flip(void)
+{
+	bool waiting = standby_status == STANDBY_STATUS_WAITING_FOR_FLIP;
+#if PERF_TRACE_VERBOSE
+	/* Keep polling after status creation until the new pixels are submitted. */
+	bool tracing = monitor_exit_trace_pending();
+	if (!waiting && !tracing)
+		return;
+	bool presented = disp_layout_first_flip_done();
+	if (tracing)
+		monitor_exit_report_poll(presented);
+	if (!waiting || !presented)
+		return;
+#else
+	if (!waiting || !disp_layout_first_flip_done())
+		return;
+#endif
+
+	standby_status = STANDBY_STATUS_READY;
+	perf_trace_stamp perf[2];
+	perf[0] = perf_trace_now();
+	standby_info_status_callback(standby_info_arg1, standby_info_arg2);
+	perf[1] = perf_trace_now();
+	const char *names[] = {"info"};
+	monitor_exit_group("standby after flip", names, perf, 1);
+#if PERF_TRACE_VERBOSE
+	monitor_exit_widgets_ready(perf[0], perf[1]);
+#endif
+}
 
 static lv_obj_t *motion_channel_label = NULL;
 
@@ -1758,7 +1993,7 @@ static int motion_rec_timer = 0;
 
 static void motion_record_task(lv_task_t *task_t)
 {
-	if (is_sdcard_insert())
+	if (media_record_local_ready())
 	{
 		if (motion_record_mode_temp)
 		{
@@ -1843,15 +2078,14 @@ static void motion_record_task(lv_task_t *task_t)
 
 static void standby_obj_disable(void)
 {
+#if PERF_TRACE_VERBOSE
+	monitor_exit_report_cancel();
+#endif
 	standby_time_display_disable();
-	standby_shortcat_disable();
+	standby_shortcuts_hide();
 
 #if defined(MEIOU_VERSION)
 	standby_weather_widgets_hidden(true);
-#endif
-
-#ifdef MAILBOX_MODULE_EN
-	mailbox_status_disable();
 #endif
 }
 
@@ -1878,12 +2112,14 @@ static void motion_detect_task(lv_task_t *task_t)
 
 static void standby_task(lv_task_t *task_t)
 {
-
+#if PERF_TRACE_VERBOSE
+	monitor_exit_report_cancel();
+#endif
 	Debug("==============================>>>\n\r");
 
 	sdcard_event_register(NULL);
 
-	standby_shortcat_disable();
+	standby_shortcuts_hide();
 	if (sdcard_insert_msg_box != NULL)
 	{
 		lv_obj_del(sdcard_insert_msg_box);
@@ -1905,10 +2141,13 @@ static void standby_task(lv_task_t *task_t)
 
 	if (backlight_status_get() == true)
 	{
-		extern void gui_raw_clear(void);
 		gui_raw_clear();
 		system_bg_fill_color(0x00, 0, 0, 1024, 600);
 		standby_black_screen(true);//backlight_open(false, false, user_data_get()->other.brightness);
+	}
+	else
+	{
+		standby_status_disable();
 	}
 }
 
@@ -1978,10 +2217,11 @@ USER_OBJ_INIT(STORTCAT_OBJ, SHORTCUT_TOTAL){
 #endif
 };
 
-static void standby_shortcat_disable(void)
+static void standby_shortcuts_hide(void)
 {
-	user_obj obj = USER_OBJ_GET(STORTCAT_OBJ, SHORTCUT_CONT);
-	lv_obj_set_hidden(obj.obj, true);
+	lv_obj_t *bar = USER_OBJ_GET(STORTCAT_OBJ, SHORTCUT_CONT).obj;
+	if (bar != NULL)
+		lv_obj_set_hidden(bar, true);
 }
 
 static void alarm_event_callback(unsigned long arg1, unsigned long arg2)
@@ -2014,56 +2254,248 @@ void standby_sdcard_callback(unsigned long arg1, unsigned long arg2)
 {
 	if (standby_task_t != NULL)
 		lv_task_reset(standby_task_t);
-	setting_sdcard_callback(arg1, arg2);
+	/* Update the four badges in the same LVGL pass as the ready prompt. */
 	standby_shorcut_refresh();
+	setting_sdcard_callback(arg1, arg2);
 }
 
-static void LAYOUT_ENETER_FUNC(standby)
+static lv_task_t *standby_media_resume_t;
+static bool standby_resume_photo;
+static bool standby_resume_music;
+
+static bool standby_photo_available(void)
 {
+	return is_sdcard_insert() && !user_data_get()->door1.motion_sensitivity &&
+		!user_data_get()->door2.motion_sensitivity &&
+		user_data_get()->scene.digital_photo_frame_sw &&
+		media_file_total_get(FILE_TYPE_SD_PICTURE, 0) > 0;
+}
+
+static bool standby_music_available(void)
+{
+	return is_sdcard_insert() && !user_data_get()->door1.motion_sensitivity &&
+		!user_data_get()->door2.motion_sensitivity &&
+		user_data_get()->other.model != MUTE_PATTERN &&
+		user_data_get()->scene.bg_music_sw &&
+		media_file_total_get(FILE_TYPE_SD_MUSIC, 0) > 0;
+}
+
+static void standby_media_resume_cancel(void)
+{
+	if (standby_media_resume_t)
+		lv_task_del(standby_media_resume_t);
+	standby_media_resume_t = NULL;
+	standby_resume_photo = false;
+	standby_resume_music = false;
+}
+
+static void standby_media_resume_task(lv_task_t *task)
+{
+	if (!task || task != standby_media_resume_t)
+		return;
+	/* Leaving standby or selecting media cancels automatic restoration. */
+	if (layout_media_waiting() || current_layout_get() != pLAYOUT(standby)) {
+		standby_media_resume_cancel();
+		return;
+	}
+	if (monitor_shutdown_busy())
+		return;
+	bool photo = standby_resume_photo && standby_photo_available();
+	bool music = standby_resume_music && standby_music_available();
+	standby_media_resume_cancel();
+	/* Slideshow needs the existing standby GUI cleanup path. Music can resume
+	 * on the current page without rebuilding the clock or issuing stop calls. */
+	if (photo)
+		goto_layout(pLAYOUT(standby));
+	else if (music && !custom_music_power)
+		music_play_parameter_init();
+}
+
+static void standby_creation_report(void)
+{
+	if (standby_clock_perf_valid) {
+		const char *names[] = {"widgets", "fonts", "colon_text", "timer", "localtime", "date", "hhmm", "time_log", "punctuation"};
+		monitor_exit_group("standby clock", names, standby_clock_perf, 9);
+		standby_clock_perf_valid = false;
+	}
+#ifdef MAILBOX_MODULE_EN
+	standby_mailbox_perf_report();
+#endif
+}
+
+static void standby_clock_base_create(perf_trace_stamp *perf)
+{
+#if PERF_TRACE_VERBOSE
+	perf[0] = perf_trace_now();
+	if (widget_perf.active)
+		monitor_exit_glyph_scope(&widget_perf.cost.clock);
+#else
+	(void)perf;
+#endif
+	standby_time_display_create();
+#if PERF_TRACE_VERBOSE
+	perf[1] = perf_trace_now();
+	if (widget_perf.active)
+		monitor_exit_glyph_scope(NULL);
+#endif
+#if defined(MEIOU_VERSION)
+	standby_weather_widgets_create();
+#endif
+#if PERF_TRACE_VERBOSE
+	perf[2] = perf_trace_now();
+#endif
+#ifdef MAILBOX_MODULE_EN
+	mailbox_status_enable();
+#endif
+#if PERF_TRACE_VERBOSE
+	perf[3] = perf_trace_now();
+#endif
+
+#if !MEIOU_DISABLE_WATCHDOG
+	watch_dog_feed();
+#endif
+#if PERF_TRACE_VERBOSE
+	perf[4] = MEIOU_DISABLE_WATCHDOG ? perf[3] : perf_trace_now();
+	if (widget_perf.active) {
+		widget_perf.shortcuts[0] = perf[4];
+		monitor_exit_glyph_scope(&widget_perf.cost.shortcuts);
+	}
+#endif
+}
+
+static void standby_shortcuts_status_create(bool defer_status)
+{
+	USER_OBJ_GROUP_CREATE(STORTCAT_OBJ);
+#if PERF_TRACE_VERBOSE
+	if (widget_perf.active)
+		monitor_exit_glyph_scope(NULL);
+#endif
+	standby_status_enable(defer_status);
+}
+
+static void standby_clock_widgets_create(bool defer_status, perf_trace_stamp *perf)
+{
+	standby_clock_base_create(perf);
+	standby_shortcuts_status_create(defer_status);
+#if PERF_TRACE_VERBOSE
+	perf[5] = perf_trace_now();
+	if (widget_perf.active)
+		widget_perf.shortcuts[SHORTCUT_TOTAL + 1] = perf[5];
+#endif
+}
+
+static void standby_enter(bool from_home)
+{
+	perf_trace_stamp perf[8];
+#if PERF_TRACE_VERBOSE
+	perf_trace_stamp setup_perf[7];
+	perf_trace_stamp clock_perf[7];
+#endif
+	perf[0] = perf_trace_now();
+#if PERF_TRACE_VERBOSE
+	monitor_exit_enter_mark(STANDBY_BEGIN, perf[0]);
+	setup_perf[0] = perf[0];
+#if PERF_TRACE_EXIT_USAGE
+	monitor_exit_usage_mark(MON_EXIT_ENTER_BEGIN, perf[0]);
+#endif
+#endif
+	bool clock_page = false;
+	standby_clock_perf_valid = false;
+#ifdef MAILBOX_MODULE_EN
+	standby_mailbox_perf_valid = false;
+#endif
+	extern unsigned long long os_get_ms(void);
+#if PERF_TRACE_VERBOSE
+	unsigned long long _perf_t0 = os_get_ms(), _perf_t1 = 0;
+#endif
+	/* One snapshot prevents missing restoration if the worker finishes while
+	 * the standby widgets below are being created. */
+	const bool shutdown_busy = monitor_shutdown_busy();
+#if PERF_TRACE_VERBOSE
+	setup_perf[1] = perf_trace_now();
+#endif
+	standby_media_resume_cancel();
+	bool photo_available = standby_photo_available();
+	bool music_available = standby_music_available();
+	standby_resume_photo = shutdown_busy && photo_available;
+	standby_resume_music = shutdown_busy && music_available;
+#if PERF_TRACE_VERBOSE
+	setup_perf[2] = perf_trace_now();
+#endif
 	sdcard_event_register(standby_sdcard_callback);
 	alarm_event_register(alarm_event_callback);
+#if PERF_TRACE_VERBOSE
+	setup_perf[3] = perf_trace_now();
+#endif
 
 	lv_obj_set_style_local_bg_opa(lv_scr_act(), LV_LABEL_PART_MAIN, LV_STATE_DEFAULT, LV_OPA_TRANSP);
+#if PERF_TRACE_VERBOSE
+	setup_perf[4] = perf_trace_now();
+#endif
 
 	fb_video_mode_enable(false);
+#if PERF_TRACE_VERBOSE
+	setup_perf[5] = perf_trace_now();
+#endif
 	lv_obj_t *obj = lv_scr_act();
 	static btn_data btn_data = btn_data_up_create(standby_click_up);
 	obj->user_data = &btn_data;
 	btn_touch_event_listen(obj);
 	lv_obj_set_click(obj, true);
+#if PERF_TRACE_VERBOSE
+	setup_perf[6] = perf_trace_now();
+#endif
 	static rom_bin_info info = rom_bin_info_get(ROM_RES_BG_BG3_JPG);
 	Debug("screen_saver:%d\n", user_data_get()->other.screen_saver);
-	if (is_sdcard_insert() == true && !user_data_get()->door1.motion_sensitivity && !user_data_get()->door2.motion_sensitivity && user_data_get()->scene.digital_photo_frame_sw && picture_play_parameter_init())
+	if (!shutdown_busy && photo_available && picture_play_parameter_init())
 	{
+		if (from_home)
+			gui_raw_clear();
 		standby_black_screen(false);//backlight_open(true, false, user_data_get()->other.brightness);
 	}
 	else if (user_data_get()->other.screen_saver == 1)
 	{
+#if PERF_TRACE_VERBOSE
+		clock_perf[0] = setup_perf[6];
+		clock_perf[1] = perf_trace_now();
+#endif
 		standby_task_t = lv_task_create(standby_task, 60000, LV_TASK_PRIO_HIGH, NULL);
-		lv_obj_invalidate(lv_scr_act());
-
-		standby_time_display_create(); // 73ms
-
-#if defined(MEIOU_VERSION)
-		standby_weather_widgets_create(); // 19ms
+		clock_page = true;
+		perf[1] = perf_trace_now();
+#if PERF_TRACE_VERBOSE
+		clock_perf[2] = perf[1];
 #endif
 
-#ifdef MAILBOX_MODULE_EN
-		mailbox_status_create(&info_mailbox);
-#endif
-
-		USER_OBJ_GROUP_CREATE(STORTCAT_OBJ);
 		standby_black_screen(false);//backlight_open(true, false, user_data_get()->other.brightness);
+#if PERF_TRACE_VERBOSE
+		clock_perf[3] = perf_trace_now();
+#endif
 		standby_bg_display();
-		dev_info_status_event_register(dev_info_status_callback);
-		dev_info_status_callback(1, 0);
+#if PERF_TRACE_VERBOSE
+		clock_perf[4] = perf_trace_now();
+#endif
+		lv_obj_invalidate(lv_scr_act());
+		/* 每次进入时同步创建时钟、天气和快捷栏，首帧一起显示。 */
+		standby_clock_widgets_create(false, &perf[1]);
+#if PERF_TRACE_VERBOSE
+		clock_perf[5] = perf[5];
+		clock_perf[6] = perf_trace_now();
+#endif
 	}
 	else
 	{
 		standby_black_screen(true);//backlight_open(false, false, user_data_get()->other.brightness);
-		system_bg_loading(&info, false);
+#if PERF_TRACE_VERBOSE
+		_perf_t1 = os_get_ms();
+#endif
+		/* This JPEG is immediately replaced with black. Do not open a second
+		 * SDK codec while the outgoing monitoring session is still draining. */
+		if (!monitor_shutdown_busy())
+			system_bg_loading(&info, false);
+#if PERF_TRACE_VERBOSE
+		Debug("[PERF] standby system_bg_loading 耗时 %llu ms\n", os_get_ms() - _perf_t1);
+#endif
 
-		extern void gui_raw_clear(void);
 		gui_raw_clear();
 
 		system_bg_fill_color(0x00, 0, 0, 1024, 600);
@@ -2075,15 +2507,70 @@ static void LAYOUT_ENETER_FUNC(standby)
 	}
 	// Debug("%s ==============================>>>%d   %lld\n\r",__func__,__LINE__,os_get_ms() - x);
 	// x = os_get_ms();
-	if (user_data_get()->other.model != MUTE_PATTERN && is_sdcard_insert() == true && !user_data_get()->door1.motion_sensitivity && !user_data_get()->door2.motion_sensitivity && user_data_get()->scene.bg_music_sw)
+	if (!shutdown_busy && standby_music_available())
 	{
 		music_play_parameter_init();
 	}
+	if (standby_resume_photo || standby_resume_music) {
+		standby_media_resume_t = lv_task_create(standby_media_resume_task, 30, LV_TASK_PRIO_HIGH, NULL);
+		if (!standby_media_resume_t) {
+			standby_media_resume_cancel();
+			Debug("standby media resume timer unavailable\n");
+		}
+	}
 	wifi_control = false;
+	perf[7] = perf_trace_now();
+#if PERF_TRACE_VERBOSE
+	monitor_exit_enter_mark(STANDBY_BODY_END, perf[7]);
+#endif
+#if PERF_TRACE_VERBOSE && PERF_TRACE_EXIT_USAGE
+	monitor_exit_usage_mark(MON_EXIT_ENTER_END, perf[7]);
+#endif
+
+#if PERF_TRACE_VERBOSE
+	Debug("[PERF] LAYOUT_ENETER_FUNC(standby) 总耗时 %llu ms\n", os_get_ms() - _perf_t0);
+#endif
+	perf_trace_stamp output[2];
+	output[0] = perf_trace_now();
+#if PERF_TRACE_VERBOSE
+	monitor_exit_enter_mark(STANDBY_LOG_END, output[0]);
+#endif
+	standby_creation_report();
+	if (clock_page) {
+		const char *names[] = {"setup", "clock", "weather", "mailbox",
+			from_home ? "watchdog" : "objects", from_home ? "widgets_status" : "info", "tail"};
+		monitor_exit_group("standby enter", names, perf, 7);
+	}
+	output[1] = perf_trace_now();
+	const char *output_names[] = {"output"};
+	monitor_exit_group("standby diagnostics", output_names, output, 1);
+#if PERF_TRACE_VERBOSE
+	const char *setup_names[] = {"shutdown_gate", "media_probe", "event_register", "root_style", "video_mode", "root_touch"};
+	monitor_exit_group("standby setup", setup_names, setup_perf, 6);
+	if (clock_page) {
+		const char *clock_names[] = {"screen_select", "timer_create", "backlight", "background", "invalidate",
+			from_home ? "widgets_inline" : "heavy_schedule"};
+		monitor_exit_group("standby clock entry", clock_names, clock_perf, 6);
+	}
+	monitor_exit_expect_widgets(clock_page, false);
+	monitor_exit_enter_mark(STANDBY_REPORT_END, perf_trace_now());
+#endif
+}
+
+static void LAYOUT_ENETER_FUNC(standby)
+{
+	standby_enter(false);
+}
+
+void standby_enter_from_home(void)
+{
+	standby_enter(true);
 }
 
 static void LAYOUT_QUIT_FUNC(standby)
 {
+	standby_media_resume_cancel();
+	standby_status_disable();
 	sdcard_event_register(setting_sdcard_callback);
 
 	if (monitor_enter_way_get() != MONITOR_ENTER_CALL)
@@ -2101,7 +2588,6 @@ static void LAYOUT_QUIT_FUNC(standby)
 	motion_detect_event_register(NULL);
 	custom_music_play_stop();
 	audio_play_stop_set();
-	dev_info_status_event_register(NULL);
 	alarm_event_register(NULL);
 
 	back_btn = NULL;
@@ -2115,6 +2601,8 @@ static void LAYOUT_QUIT_FUNC(standby)
 		lv_task_del(standby_timer_ptask);
 		standby_timer_ptask = NULL;
 	}
+	memset(time_obj_group, 0, sizeof(time_obj_group));
+	standby_clock_cont = NULL;
 	if (motion_time_ptask != NULL)
 	{
 		lv_task_del(motion_time_ptask);
@@ -2223,7 +2711,7 @@ static void monitor_video_mode_open(bool fb_video_enable)
 	video_raw_clear();
 	monitor_open(false); // 打开指定通道的监控
 	// 这一段代码要放在monitor_open后面，monitor_open内部也调用fb_video_mode_enable函数，因此需要出来再次调用一次fb_video_mode_enable
-	fb_video_mode_enable(fb_video_enable);
+	fb_video_mode_enable(fb_video_enable && get_video_decode_state());
 }
 
 static void monitor_video_mode_close(void)
@@ -2270,7 +2758,6 @@ void motion_detect_func(unsigned long arg1, unsigned long arg2)
 
 	if (user_data_get()->other.screen_saver == 1 && user_data_get()->other.MD_preview)
 	{
-		dev_info_status_event_register(NULL);
 		standby_obj_disable();
 	}
 

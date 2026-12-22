@@ -36,6 +36,10 @@ extern "C" {
  *      MACROS
  **********************/
 extern void lv_port_indev_init(void);
+/* UI thread only. Query pending touch input without consuming an event. */
+extern bool lv_port_touch_pending(void);
+/* Recheck the evdev queue after dispatching a fresh touch press. */
+extern bool lv_port_touch_recheck(const lv_indev_t *indev);
 
 #ifdef __cplusplus
 } /* extern "C" */

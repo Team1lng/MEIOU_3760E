@@ -16,3 +16,21 @@ output/
 *.cache
 *.depend
 *.o
+
+# Upgrade source and scripts used by the APP build.
+!/src/api/upgrade/
+/src/api/upgrade/*
+!/src/api/upgrade/*.c
+!/src/api/upgrade/*.h
+!/upgrade/
+/upgrade/*
+!/upgrade/make_image.sh
+!/upgrade/scripts/
+/upgrade/scripts/*
+!/upgrade/scripts/update.sh
+!/upgrade/platform/
+/upgrade/platform/*
+!/upgrade/platform/update.sh
+!/upgrade/app/
+/upgrade/app/*
+!/upgrade/app/hi3881_reload.sh

@@ -11,6 +11,7 @@ bool audio_decode_start(void);
 bool audio_decode_stop(void);
 
 bool audio_decode_close(void);
+bool audio_decode_is_running(void);
 
 bool audio_decode_queue_push(unsigned char* data ,int len);
 

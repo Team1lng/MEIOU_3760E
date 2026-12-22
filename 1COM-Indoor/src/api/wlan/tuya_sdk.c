@@ -1,4 +1,5 @@
 #include "tuya_sdk.h"
+#include "file_api.h"
 #include "ak_thread.h"
 #include <stdio.h>
 #include "tuya_ipc_api.h"
@@ -14,6 +15,14 @@
 #include <sys/types.h>
 #include <dirent.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
+#include <errno.h>
+#include <pthread.h>
+#include <stdint.h>
+#include <unistd.h>
+#include "../upgrade/upgrade_download.h"
+#include "../upgrade/upgrade_process.h"
+#include "../../layout/ak_drv_wdt.h"
 
 #define IPC_APP_STORAGE_PATH TUYA_CACHE_PATH
 // #define IPC_APP_STORAGE_PATH TUYA_DATA_PATH
@@ -891,11 +900,6 @@ int is_tuya_cloud_connected_num(void)
 
 #include "tuya_ipc_stream_storage.h"
 #include "tuya_stream_storage.h"
-#ifdef SDCARD_PARTITION
-#define TUYA_IPC_STREAM_BASE_PATH "/mnt/tf2/"
-#else
-#define TUYA_IPC_STREAM_BASE_PATH "/mnt/tf/"
-#endif
 static OPERATE_RET TUYA_APP_Init_Stream_Storage(void)
 {
     IPC_MEDIA_INFO_S info;
@@ -917,8 +921,9 @@ static OPERATE_RET TUYA_APP_Init_Stream_Storage(void)
     info.audio_databits[E_CHANNEL_AUDIO] = TUYA_AUDIO_DATABITS_16; /* Bit width */
     info.audio_channel[E_CHANNEL_AUDIO] = TUYA_AUDIO_CHANNEL_MONO; // TUYA_AUDIO_CHANNEL_MONO;/* channel */
     info.audio_fps[E_CHANNEL_AUDIO] = 32;                          /* Fragments per second */
-    int ret = tuya_ipc_ss_init(TUYA_IPC_STREAM_BASE_PATH, &info, 1400, NULL);
-    tuya_ipc_ss_set_write_mode(SS_WRITE_MODE_EVENT);
+    int ret = tuya_ipc_ss_init(TUYA_SD_PATH "/", &info, 1400, NULL);
+    if (ret == OPRT_OK)
+        tuya_ipc_ss_set_write_mode(tuya_ipc_sd_get_mode_config());
     tuya_stream_storage_init();
     return ret;
 }
@@ -945,10 +950,17 @@ static void tuya_status_change_func(const BYTE_T stat)
         break;
     case WF_START_AP_ONLY:
     case STAT_MQTT_OFFLINE:
+    {
+        bool was_online = p2p_online;
         p2p_online = false;
-        // tuya_mqtt_offline_event();
+        if (stat == STAT_MQTT_OFFLINE && was_online && Wlan0UsesRtl8188())
+        {
+            extern bool tuya_mqtt_offline_event(void);
+            tuya_mqtt_offline_event();
+        }
         printf("\n\r============= mqtt is off =================\r\n");
         break;
+    }
     default:
         printf("get status change stat %d\n", stat);
         break;
@@ -974,37 +986,79 @@ static void tuya_rest_system_func(GW_RESET_TYPE_E type)
     system("reboot");
 }
 
-/* OTA */
-// Callback after downloading OTA files
+/* OTA: only the bounded APP package is accepted without SD storage. */
+static pthread_mutex_t ota_mutex = PTHREAD_MUTEX_INITIALIZER;
+static meiou_download *ota_download;
+static uintptr_t ota_generation;
+static bool ota_busy;
+static bool ota_cleanup_pending;
+
+/* Called with ota_mutex held. Claim the same cross-process lock used by the
+ * launcher before removing this generation's complete temporary package. */
+static bool ota_discard_completed(void)
+{
+    bool removed;
+    if (!ota_cleanup_pending)
+        return true;
+    if (mkdir("/tmp/meiou-upgrade.lock", 0700) != 0)
+        return false;
+    removed = unlink(MEIOU_OTA_PATH) == 0 || errno == ENOENT;
+    if (rmdir("/tmp/meiou-upgrade.lock") != 0)
+        return false;
+    if (removed)
+        ota_cleanup_pending = false;
+    return removed;
+}
+
+static int run_upgrade_program(const char *program, const char *option,
+                               const char *mode, const char *path)
+{
+    char *with_option[] = {(char *)program, (char *)option, (char *)mode, (char *)path, NULL};
+    char *plain[] = {(char *)program, (char *)mode, (char *)path, NULL};
+    return meiou_upgrade_run(program, option ? with_option : plain);
+}
+
 VOID IPC_APP_upgrade_notify_cb(IN CONST FW_UG_S *fw,
                                IN CONST INT_T download_result,
                                IN PVOID_T pri_data)
 {
-    FILE *p_upgrade_fd = (FILE *)pri_data;
-    if (p_upgrade_fd)
+    meiou_download *download;
+    int completed;
+    (void)fw;
+    pthread_mutex_lock(&ota_mutex);
+    if ((uintptr_t)pri_data != ota_generation || !ota_download)
     {
-        fclose(p_upgrade_fd);
+        pthread_mutex_unlock(&ota_mutex);
+        return;
     }
+    download = ota_download;
+    ota_download = NULL;
+    pthread_mutex_unlock(&ota_mutex);
 
-    printf("Upgrade Finish\n\r");
-    printf("download_result:%d fw_url:%s\n\r", download_result, fw->fw_url);
-
-    if (download_result == 0)
+    completed = meiou_download_finish(download, download_result == OPRT_OK) == 0;
+    if (completed &&
+        run_upgrade_program(MEIOU_UPGRADE_ENGINE, "--check", "app", MEIOU_OTA_PATH) == 0)
     {
-        /* The developer needs to implement the operation of OTA upgrade,
-        when the OTA file has been downloaded successfully to the specified path. [ p_mgr_info->upgrade_file_path ]*/
+        /* Only hand off a watchdog that the app was built to start. */
+#if !MEIOU_DISABLE_WATCHDOG
+        if (ak_drv_wdt_close() == 0)
+#endif
+        {
+            /* The launcher only returns on a failure before quiescing the system.
+             * Once flashing starts it retains its independent recovery runtime. */
+            run_upgrade_program(MEIOU_UPGRADE_LAUNCH, NULL, "app", MEIOU_OTA_PATH);
+#if !MEIOU_DISABLE_WATCHDOG
+            ak_drv_wdt_open(10); /* Restore the UI watchdog on launcher failure. */
+#endif
+        }
     }
-    extern int ak_drv_wdt_close(void);
-    ak_drv_wdt_close();
-    system("cp /etc/config/wpa_supplicant.conf /app/data");
-    system("tar -zxvf /tmp/TWO_WIRE_APP -C /tmp;killall ANYKA37E.BIN;/tmp/update.sh &");
-    // system("tar -zxvf TWO_WIRE_APP");
-    // system("./update.sh &");
-    // TODO
-    // reboot system
+    pthread_mutex_lock(&ota_mutex);
+    ota_cleanup_pending = completed;
+    ota_busy = !ota_discard_completed();
+    pthread_mutex_unlock(&ota_mutex);
+    printf("OTA not applied; application remains active\n");
 }
 
-// To collect OTA files in fragments and write them to local files
 OPERATE_RET IPC_APP_get_file_data_cb(IN CONST FW_UG_S *fw,
                                      IN CONST UINT_T total_len,
                                      IN CONST UINT_T offset,
@@ -1013,36 +1067,66 @@ OPERATE_RET IPC_APP_get_file_data_cb(IN CONST FW_UG_S *fw,
                                      OUT UINT_T *remain_len,
                                      IN PVOID_T pri_data)
 {
-    printf("Rev File Data:\n\r");
-    printf("total_len:%d  fw_url:%s\n\r", total_len, fw->fw_url);
-    printf("Offset:%d Len:%d\n\r", offset, len);
-
-    // report UPGRADE process, NOT only download percent, consider flash-write time
-    // APP will report overtime fail, if uprgade process is not updated within 60 seconds
-
-    int download_percent = (offset * 100) / (total_len + 1);
-    int report_percent = download_percent; // as an example, download 100% = 50%  upgrade work finished
-    tuya_ipc_upgrade_progress_report(report_percent);
-
-    FILE *p_upgrade_fd = (FILE *)pri_data;
-    if (p_upgrade_fd)
-    {
-        fwrite(data, 1, len, p_upgrade_fd);
-    }
-    // APP will report "uprage success" after reboot and new FW version is reported inside SDK automaticlly
+    int result = -1;
+    (void)fw;
+    if (!remain_len)
+        return OPRT_INVALID_PARM;
+    *remain_len = len;
+    pthread_mutex_lock(&ota_mutex);
+    if ((uintptr_t)pri_data == ota_generation && ota_download)
+        result = meiou_download_write(ota_download, total_len, offset, data, len);
+    pthread_mutex_unlock(&ota_mutex);
+    if (result != 0)
+        return OPRT_WRITE_FILE_FAILED;
+    *remain_len = 0;
+    /* Completion is reported by rebooting into the new firmware, not by download. */
+    if (total_len)
+        tuya_ipc_upgrade_progress_report((UINT_T)(((uint64_t)offset + len) * 90 / total_len));
     return OPRT_OK;
 }
 
 static void tuya_upgrade_info_func(const FW_UG_S *fw)
 {
-    printf("Rev Upgrade Info \n\r");
-    printf("fw->fw_url:%s \n\r", fw->fw_url);
-    printf("fw->fw_md5:%s \n\r", fw->fw_md5);
-    printf("fw->sw_ver:%s \n\r", fw->sw_ver);
-    printf("fw->file_size:%u \n\r", fw->file_size);
-    printf("fw->fw_hmac:%s \n\r", fw->fw_hmac);
-    FILE *p_upgrade_fd = fopen("/tmp/TWO_WIRE_APP", "w+b");
-    tuya_ipc_upgrade_sdk(fw, IPC_APP_get_file_data_cb, IPC_APP_upgrade_notify_cb, p_upgrade_fd);
+    uintptr_t generation;
+    OPERATE_RET result;
+    if (!fw)
+        return;
+    pthread_mutex_lock(&ota_mutex);
+    /* An unrelated launcher may have held the lock when cleanup was requested.
+     * Retry cleanup when it releases the lock instead of wedging OTA until reboot. */
+    if (ota_busy && !ota_download && ota_cleanup_pending && ota_discard_completed())
+        ota_busy = false;
+    if (ota_busy || access("/tmp/meiou-upgrade.lock", F_OK) == 0)
+    {
+        pthread_mutex_unlock(&ota_mutex);
+        printf("OTA already active\n");
+        return;
+    }
+    ota_download = meiou_download_begin(MEIOU_OTA_PATH, fw->file_size);
+    if (!ota_download)
+    {
+        pthread_mutex_unlock(&ota_mutex);
+        printf("OTA rejected: invalid size, insufficient space, or partial download exists\n");
+        return;
+    }
+    ota_busy = true;
+    if (++ota_generation == 0)
+        ++ota_generation;
+    generation = ota_generation;
+    pthread_mutex_unlock(&ota_mutex);
+    result = tuya_ipc_upgrade_sdk(fw, IPC_APP_get_file_data_cb,
+                                 IPC_APP_upgrade_notify_cb, (PVOID_T)generation);
+    if (result != OPRT_OK)
+    {
+        pthread_mutex_lock(&ota_mutex);
+        if (generation == ota_generation && ota_download)
+        {
+            meiou_download_finish(ota_download, 0);
+            ota_download = NULL;
+            ota_busy = false;
+        }
+        pthread_mutex_unlock(&ota_mutex);
+    }
 }
 
 static bool tuya_sdk_start(void)

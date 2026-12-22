@@ -1,3 +1,4 @@
+#include "system_time.h"
 #include "lvgl.h"
 #include <stdio.h>
 #include "lv_port_disp.h"
@@ -8,6 +9,7 @@
 #include "layout_define.h"
 #include "leo_api.h"
 #include "user_data.h"
+#include "monitor_exit_trace.h"
 
 #include <stdlib.h>
 #include <sys/signal.h>
@@ -180,8 +182,14 @@ static void ak_eth_reload(void)
 
 void main_device_monitor_busy_func(unsigned long arg1, unsigned long arg2)
 {
+    /* 退出监控时积压的忙线事件可能在 Home 已显示后才被派发。 */
+    if (current_layout_get() == &layout_home && !outdoor_busy_blocks_home((network_device)arg1))
+        return;
+
 #if (defined(MEIOU_VERSION))
-    if (current_layout_get() != &layout_dev_busy && monitor_enter_way_get() != MONITOR_ENTER_TUYA)
+    if (current_layout_get() != &layout_dev_busy &&
+        current_layout_get() != &layout_standby &&
+        monitor_enter_way_get() != MONITOR_ENTER_TUYA)
     {
         Debug("\n\n\n\n");
         goto_layout(pLAYOUT(dev_busy));
@@ -228,11 +236,14 @@ void mute_poll_task(lv_task_t *task_t)
 static void hwclock_sync_task(lv_task_t *task_t)
 {
     // printf(" =================== SYS -> RTC ==============\n");
-    system("hwclock -w");
+    if (system_time_write_rtc() < 0) perror("write RTC");
 }
 
 void hwclock_sync_timer_init(void)
 {
+#if PERF_TRACE_EXIT_PHASE_USAGE
+    monitor_exit_task_register((uintptr_t)hwclock_sync_task, "hwclock_sync");
+#endif
     lv_task_create(hwclock_sync_task, 120 * 1000, LV_TASK_PRIO_LOW, NULL);
 }
 
@@ -248,7 +259,7 @@ int main(int argv, char **argc)
 
     Debug("INDOOR VERSION:%s-%s\n", __DATE__, __TIME__);
     system("echo 0 > /proc/sys/vm/oom_dump_tasks");
-    system("hwclock -w");
+    if (system_time_write_rtc() < 0) perror("write RTC");
     handle_for_sigpipe();
 
     ak_eth_reload();
@@ -263,11 +274,15 @@ int main(int argv, char **argc)
     user_data_init();
 
     lv_init();            // lvgl 系统初始化
-    lv_port_disp_init();  // lvgl 显示接口初始化,放在 lv_init()的后面
+    if (!lv_port_disp_init())
+        return EXIT_FAILURE;
     lv_port_indev_init(); // lvgl 输入接口初始化,放在 lv_init()的后面
 
     leo_api_init();
-
+    monitor_shutdown_worker_init();
+#if PERF_TRACE_VERBOSE
+    monitor_exit_report_init();
+#endif
     // extern void PWM1_AVDD(void);
     // PWM1_AVDD();
     network_devices_enable_init();
@@ -289,11 +304,17 @@ int main(int argv, char **argc)
 
     extern void hardware_detect_task(lv_task_t * task_t);
     door_chime_det_task_t = lv_task_create(hardware_detect_task, 50, LV_TASK_PRIO_MID, NULL);
+#if PERF_TRACE_EXIT_PHASE_USAGE
+    monitor_exit_task_register((uintptr_t)hardware_detect_task, "hardware_detect");
+#endif
 
     /* 时间漂移补偿任务，每60秒检查一次，每6小时自动校准 */
     extern void time_calibrate_task(lv_task_t *task);
     lv_task_t *time_cal_task = lv_task_create(time_calibrate_task, 60 * 1000, LV_TASK_PRIO_MID, NULL);
     time_cal_task->clean_lock = false;
+#if PERF_TRACE_EXIT_PHASE_USAGE
+    monitor_exit_task_register((uintptr_t)time_calibrate_task, "time_calibrate");
+#endif
 
     // 2 分钟一次的系统时间与 RTC 同步任务，防止系统时间漂移过大
     hwclock_sync_timer_init();

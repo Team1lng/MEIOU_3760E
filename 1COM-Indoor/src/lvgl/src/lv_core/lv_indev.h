@@ -40,6 +40,10 @@ void _lv_indev_init(void);
  */
 void _lv_indev_read_task(lv_task_t * task);
 
+/** From a pointer press event, request one nonblocking readiness check after
+ * dispatch. A ready driver continues in the same bounded read loop. */
+void _lv_indev_recheck_after_press(const lv_obj_t * obj, bool (*ready)(const lv_indev_t *));
+
 /**
  * Get the currently processed input device. Can be used in action functions too.
  * @return pointer to the currently processed input device or NULL if no input device processing

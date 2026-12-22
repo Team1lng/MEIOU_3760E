@@ -104,6 +104,19 @@ clean_uboot()
 	cd -
 }
 
+check_boot_ram()
+{
+	# The external ENV can mask a binary built for another board size.
+	case "$DRAM" in 64M|128M) ;; *) return 0 ;; esac
+	LC_ALL=C tr '\000' '\n' < "$1" | LC_ALL=C awk -v ram="$DRAM" '
+		/^mem=mem=(64|128)M$/         { mem++; if ($0 != "mem=mem=" ram) bad=1 }
+		/^memsize=memsize=(64|128)M$/ { size++; if ($0 != "memsize=memsize=" ram) bad=1 }
+		END { exit !(mem == 1 && size == 1 && !bad) }
+	' && return 0
+	echo "U-Boot defaults do not match DRAM=$DRAM. Clean and rebuild the U-Boot tree." >&2
+	return 1
+}
+
 install_uboot_image()
 {
 	cd uboot
@@ -113,7 +126,8 @@ install_uboot_image()
 		cp -f spl/u-boot-spl.bin $uboot_install_dir
 	    cp -f u-boot.img $uboot_install_dir
 	else
-	    cp -f u-boot.bin $uboot_install_dir
+	    check_boot_ram u-boot.bin || return 1
+	    cp -f u-boot.bin "$uboot_install_dir" || return 1
 	fi
 
 	cd -
@@ -122,6 +136,17 @@ install_uboot_image()
 build_uboot()
 {
 	cd uboot
+
+	# The vendor makefiles cache absolute header paths even after the SDK moves.
+	# Recreate those dependencies before make decides whether to reuse old objects.
+	local board_header="$(pwd -P)/include/configs/ak_board.h"
+	local dep
+	for dep in board/anyka/anycloud_ak37e/.depend.anycloud_ak37e common/.depend.env_common; do
+		if [ -f "$dep" ] && ! grep -Fq -- "$board_header" "$dep"; then
+			make distclean || return 1
+			break
+		fi
+	done
 
 	# 根据配置项修改头文件
 	modify_uboot_config
@@ -142,8 +167,11 @@ build_uboot()
 	    exit 1
 	fi
 
-	cp -rf u-boot.bin ../../upgrade/platform/
-	cp -rf u-boot.bin ../../tools/burntool/
+	if [ "$FLASH_TYPE" = NOR ]; then
+		check_boot_ram u-boot.bin || return 1
+	fi
+	cp -f u-boot.bin ../../upgrade/platform/ || return 1
+	cp -f u-boot.bin ../../tools/burntool/ || return 1
 	
 	cd -
 }
@@ -167,7 +195,7 @@ if test ! -z $1 ; then
 	
 	if test $option = "-i" ; then
 		install_uboot_image
-		exit 0
+		exit $?
 	fi
 fi
 
@@ -180,6 +208,3 @@ if test ! -d "uboot" ; then
 fi
 
 build_uboot
-
-echo "cp uboot/u-boot.bin ../tools/burntool -f"
-cp uboot/u-boot.bin ../tools/burntool -f

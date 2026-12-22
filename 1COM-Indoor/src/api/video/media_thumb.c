@@ -1,25 +1,29 @@
 #include "video_decode.h"
 #include "ak_thread.h"
-#include "stdio.h"
-#include "stdlib.h"
-#include "time.h"
-#include "unistd.h"
-#include "queue.h"
 #include "ak_mem.h"
 #include "ak_vdec.h"
-#include "string.h"
-#include <sys/types.h>
-#include <sys/stat.h>
-#include <fcntl.h>
-#include <unistd.h>
-#include <sys/stat.h>
-#include "ak_common_graphics.h"
-#include "ak_tde.h"
-#include "lvgl.h"
 #include "avilib.h"
+#include <errno.h>
+#include <fcntl.h>
+#include <stdio.h>
+#include <string.h>
+#include <strings.h>
+#include <sys/stat.h>
+#include <time.h>
+#include <unistd.h>
+
+extern bool system_bg_draw_frame(const struct ak_vdec_frame *frame, int x, int y, int w, int h);
+
+#define THUMB_SEND_IDLE_MS 500
+#define THUMB_FRAME_WAIT_MS 1000
+#define THUMB_WORK_MS (THUMB_FRAME_WAIT_MS + THUMB_SEND_IDLE_MS)
+#define THUMB_READ_BYTES (32 * 1024)
 
 static int media_mjpeg_handle_id = -1;
 static int media_h264_handle_id = -1;
+static int media_playback_handle_id = -1;
+static bool jpeg_handle_invalid;
+static bool h264_handle_invalid;
 static int media_thumb_width = 0;
 static int media_thumb_height = 0;
 
@@ -28,164 +32,160 @@ static bool media_thumb_thread = false;
 
 static bool media_decode_device_ready = false;
 
-static ak_mutex_t media_thumb_mutex;
-static void media_thumb_mutex_init(void)
+static ak_mutex_t media_thumb_mutex = PTHREAD_MUTEX_INITIALIZER;
+
+static bool thumb_decode_drain(int handle)
 {
-	static bool is_first = true;
-	if (is_first == true)
+	if (handle < 0)
 	{
-		is_first = false;
-		ak_thread_mutex_init(&media_thumb_mutex, NULL);
+		return false;
 	}
+
+	struct ak_vdec_frame frame = {0};
+	int frames = 0;
+	while (ak_vdec_get_frame(handle, &frame) == 0)
+	{
+		if (ak_vdec_release_frame(handle, &frame) != 0)
+			return false;
+		/* A corrupt producer must not keep this drain loop running forever. */
+		if (++frames >= 500)
+		{
+			return false;
+		}
+	}
+	if (ak_vdec_end_stream(handle) != 0)
+	{
+		return false;
+	}
+	for (int elapsed = 0; elapsed < 500; elapsed++)
+	{
+		int status = 0;
+		if (ak_vdec_get_frame(handle, &frame) == 0 &&
+			ak_vdec_release_frame(handle, &frame) != 0)
+			return false;
+		if (ak_vdec_get_decode_finish(handle, &status) != 0)
+		{
+			return false;
+		}
+		if (status)
+		{
+			return ak_vdec_clear_buff(handle) == 0;
+		}
+		ak_sleep_ms(1);
+	}
+	fprintf(stderr, "Thumbnail decoder drain timed out, handle=%d\n", handle);
+	return false;
+}
+
+static void thumb_invalidate_locked(int handle)
+{
+	if (handle == media_mjpeg_handle_id)
+		jpeg_handle_invalid = true;
+	if (handle == media_h264_handle_id)
+		h264_handle_invalid = true;
+}
+
+static bool thumb_prepare_locked(int handle)
+{
+	if (thumb_decode_drain(handle))
+		return true;
+	thumb_invalidate_locked(handle);
+	return false;
 }
 
 bool media_thumb_decode_clear(int handle)
 {
-	if (handle == -1)
-	{
+	if (handle < 0)
 		return false;
-	}
-
-	struct ak_vdec_frame frame = {0};
-	while (ak_vdec_get_frame(handle, &frame) == 0)
-	{
-		ak_vdec_release_frame(handle, &frame);
-	}
-
-	ak_vdec_end_stream(handle);
-	while (1)
-	{
-		int status = 0;
-		if (ak_vdec_get_frame(handle, &frame) == 0)
-		{
-			ak_vdec_release_frame(handle, &frame);
-		}
-		ak_vdec_get_decode_finish(handle, &status);
-		ak_sleep_ms(100);
-		if (status)
-		{
-			break;
-		}
-		// ak_sleep_ms(100);
-	}
-	ak_vdec_clear_buff(handle);
-	return true;
+	ak_thread_mutex_lock(&media_thumb_mutex);
+	bool cleared = handle != media_playback_handle_id && thumb_prepare_locked(handle);
+	ak_thread_mutex_unlock(&media_thumb_mutex);
+	return cleared;
 }
 
 bool media_thumb_decode_refresh(int handle)
 {
-	if (handle == -1)
-	{
-		return false;
-	}
-
-	printf("%s ===========================>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>\n",__func__);
-	struct ak_vdec_frame frame = {0};
-	ak_vdec_end_stream(handle);
-	while (1)
-	{
-		int status = 0;
-		if (ak_vdec_get_frame(handle, &frame) == 0)
-		{
-			ak_vdec_release_frame(handle, &frame);
-		}
-		ak_vdec_get_decode_finish(handle, &status);
-		if (status)
-		{
-			break;
-		}
-		ak_sleep_ms(1);
-	}
-	ak_vdec_clear_buff(handle);
-	return true;
+	return media_thumb_decode_clear(handle);
 }
+
 static void media_thumb_decode_close(int handle)
 {
-	if (handle == -1)
+	if (handle >= 0)
 	{
-		return;
+		thumb_decode_drain(handle);
+		ak_vdec_close(handle);
 	}
+}
 
-	media_thumb_decode_clear(handle);
-#if 0
-	struct ak_vdec_frame frame = {0};
-	ak_vdec_end_stream(handle);
-	while(1)
+/* Caller holds media_thumb_mutex. A browsing session only allocates codecs
+ * it actually uses; already-open handles stay valid for playback callers. */
+static int media_thumb_decoder_get_locked(enum encode_output_type type)
+{
+	if (monitor_shutdown_busy())
+		return -1;
+	if (!madia_thumb_task_run || !media_decode_device_ready)
 	{
-		int status = 0;
-		if(ak_vdec_get_frame(handle, &frame) == 0)
-		{	
-			ak_vdec_release_frame(handle, &frame);
-		}	
-		else if(ak_vdec_get_decode_finish(handle, &status) ||(status))
-		{
-				break;
-		}
-		ak_sleep_ms(1);
+		return -1;
 	}
-#endif
-	ak_vdec_close(handle);
+	int *handle = type == MJPEG_ENC_TYPE ? &media_mjpeg_handle_id : &media_h264_handle_id;
+	bool invalid = type == MJPEG_ENC_TYPE ? jpeg_handle_invalid : h264_handle_invalid;
+	if (*handle >= 0)
+		return invalid || *handle == media_playback_handle_id ? -1 : *handle;
+	/* Reserve the shared display surface before playback allocates its frames. */
+	if (!video_raw_acquire())
+	{
+		fprintf(stderr, "Unable to allocate thumbnail display buffer\n");
+		return -1;
+	}
+	video_raw_release();
+	struct ak_vdec_param param = {0};
+	param.vdec_type = type;
+	param.output_type = AK_YUV420SP;
+	param.sc_width = media_thumb_width;
+	param.sc_height = media_thumb_height;
+	param.frame_buf_num = type == MJPEG_ENC_TYPE ? 2 : 3;
+	/* The shipping JPEG decoder checks each new input against this buffer. */
+	param.stream_buf_size = type == MJPEG_ENC_TYPE ? MEDIA_MJPEG_STREAM_BYTES : MEDIA_H264_STREAM_BYTES;
+	int opened = -1;
+	if (ak_vdec_open(&param, &opened) != 0 || opened < 0)
+	{
+		fprintf(stderr, "Unable to open thumbnail decoder, codec=%d\n", type);
+		return -1;
+	}
+	*handle = opened;
+	return *handle;
 }
 
 static void *media_thumb_open_task(void *arg)
 {
-	printf("media_thumb_open_task====================++>S\n");
-	media_thumb_thread = true;
-
-	if (media_mjpeg_handle_id == -1)
+	(void)arg;
+	ak_thread_mutex_lock(&media_thumb_mutex);
+	media_decode_device_ready = madia_thumb_task_run;
+	ak_thread_mutex_unlock(&media_thumb_mutex);
+	for (;;)
 	{
-		struct ak_vdec_param param;
-		memset(&param, 0, sizeof(struct ak_vdec_param));
-		param.vdec_type = MJPEG_ENC_TYPE;
-		param.output_type = AK_YUV420SP;
-		param.sc_width = media_thumb_width;
-		param.sc_height = media_thumb_height;
-		param.frame_buf_num = 2;
-		param.stream_buf_size = 307200;
-		if (ak_vdec_open(&param, &media_mjpeg_handle_id))
+		ak_thread_mutex_lock(&media_thumb_mutex);
+		if (!madia_thumb_task_run && media_playback_handle_id < 0)
 		{
-			printf("open video mjpeg device fail \n\r");
+			media_decode_device_ready = false;
+			int jpeg_handle = media_mjpeg_handle_id;
+			int h264_handle = media_h264_handle_id;
+			media_mjpeg_handle_id = -1;
+			media_h264_handle_id = -1;
+			jpeg_handle_invalid = h264_handle_invalid = false;
+			ak_thread_mutex_unlock(&media_thumb_mutex);
+			/* Keep state queries and their timeouts responsive while SDK teardown
+			 * runs. A new session still waits for media_thumb_thread to clear. */
+			media_thumb_decode_close(jpeg_handle);
+			media_thumb_decode_close(h264_handle);
+			ak_thread_mutex_lock(&media_thumb_mutex);
+			media_thumb_thread = false;
+			ak_thread_mutex_unlock(&media_thumb_mutex);
+			break;
 		}
-		ak_vdec_clear_buff(media_mjpeg_handle_id);
-	}
-
-	if (media_h264_handle_id == -1)
-	{
-		struct ak_vdec_param param;
-		memset(&param, 0, sizeof(struct ak_vdec_param));
-		param.vdec_type = H264_ENC_TYPE;
-		param.output_type = AK_YUV420SP;
-		param.sc_width = media_thumb_width;
-		param.sc_height = media_thumb_height;
-		param.frame_buf_num = 3;
-		param.stream_buf_size = 4*1024*1024;
-		if (ak_vdec_open(&param, &media_h264_handle_id))
-		{
-			printf("open video h264 device fail \n\r");
-		}
-		ak_vdec_clear_buff(media_h264_handle_id);
-	}
-	media_decode_device_ready = true;
-	while (madia_thumb_task_run == true)
-	{
+		ak_thread_mutex_unlock(&media_thumb_mutex);
 		ak_sleep_ms(10);
 	}
-
-	/*
-	 *
-	 *	增加互斥锁，防止在主线程加载解码图片的时候将解码器关闭
-	 */
-	ak_thread_mutex_lock(&media_thumb_mutex);
-	media_thumb_decode_close(media_mjpeg_handle_id);
-	media_thumb_decode_close(media_h264_handle_id);
-	media_decode_device_ready = false;
-	ak_thread_mutex_unlock(&media_thumb_mutex);
-
-	media_mjpeg_handle_id = -1;
-	media_h264_handle_id = -1;
-
-	media_thumb_thread = false;
-	printf("===========<<< media thumb close finish >>>===========\n");
 	ak_thread_exit();
 	return NULL;
 }
@@ -195,176 +195,256 @@ bool media_thumb_wait_thread_quit(void)
 	int timeout = 300;
 	while (timeout--)
 	{
-		if (media_thumb_thread == false)
+		ak_thread_mutex_lock(&media_thumb_mutex);
+		bool running = media_thumb_thread;
+		ak_thread_mutex_unlock(&media_thumb_mutex);
+		if (!running)
 		{
 			return true;
 		}
 		usleep(10 * 1000);
 	}
-	printf("%s=======>%d\n",__func__,false);
 	return false;
 }
 
+static bool video_thumb_wait_ready(void);
+
 bool media_thumb_device_open(int width, int height)
 {
-	media_thumb_mutex_init();
-
-	if (madia_thumb_task_run == true)
+	if (monitor_shutdown_busy())
+		return false;
+	ak_thread_mutex_lock(&media_thumb_mutex);
+	bool running = madia_thumb_task_run;
+	ak_thread_mutex_unlock(&media_thumb_mutex);
+	if (running || width <= 0 || height <= 0 || !media_thumb_wait_thread_quit())
 	{
 		return false;
 	}
-
-	if (media_thumb_wait_thread_quit() == false)
+	ak_thread_mutex_lock(&media_thumb_mutex);
+	if (madia_thumb_task_run || media_thumb_thread)
 	{
-		printf("thumb thread wait error \n");
+		ak_thread_mutex_unlock(&media_thumb_mutex);
 		return false;
 	}
-
 	media_thumb_width = width;
 	media_thumb_height = height;
-
 	media_decode_device_ready = false;
 	madia_thumb_task_run = true;
+	/* Publish before creating the thread so a quick close/reopen waits for it. */
+	media_thumb_thread = true;
 	ak_pthread_t thread_id;
-	ak_thread_create(&thread_id, media_thumb_open_task, NULL, ANYKA_THREAD_NORMAL_STACK_SIZE, -1);
+	int ret = ak_thread_create(&thread_id, media_thumb_open_task, NULL, ANYKA_THREAD_NORMAL_STACK_SIZE, -1);
+	if (ret != 0)
+	{
+		madia_thumb_task_run = false;
+		media_thumb_thread = false;
+		ak_thread_mutex_unlock(&media_thumb_mutex);
+		return false;
+	}
 	ak_thread_detach(thread_id);
+	ak_thread_mutex_unlock(&media_thumb_mutex);
 	return true;
+}
+
+static int media_thumb_decoder_get(enum encode_output_type type)
+{
+	if (!video_thumb_wait_ready())
+	{
+		return -1;
+	}
+	ak_thread_mutex_lock(&media_thumb_mutex);
+	int handle = media_thumb_decoder_get_locked(type);
+	ak_thread_mutex_unlock(&media_thumb_mutex);
+	return handle;
 }
 
 int media_h264_decode_handle_id_get(void)
 {
-	return media_h264_handle_id;
+	return media_thumb_decoder_get(H264_ENC_TYPE);
 }
 
 int media_mjpeg_decode_handle_id_get(void)
 {
-	return media_mjpeg_handle_id;
+	return media_thumb_decoder_get(MJPEG_ENC_TYPE);
+}
+
+int media_thumb_playback_acquire(enum encode_output_type type)
+{
+	if ((type != H264_ENC_TYPE && type != MJPEG_ENC_TYPE) || !video_thumb_wait_ready())
+		return -1;
+
+	ak_thread_mutex_lock(&media_thumb_mutex);
+	int handle = -1;
+	if (media_playback_handle_id < 0)
+	{
+		handle = media_thumb_decoder_get_locked(type);
+		if (handle >= 0)
+		{
+			if (thumb_prepare_locked(handle))
+				media_playback_handle_id = handle;
+			else
+				handle = -1;
+		}
+	}
+	ak_thread_mutex_unlock(&media_thumb_mutex);
+	return handle;
+}
+
+void media_thumb_playback_invalidate(int handle)
+{
+	ak_thread_mutex_lock(&media_thumb_mutex);
+	if (handle >= 0 && handle == media_playback_handle_id)
+		thumb_invalidate_locked(handle);
+	ak_thread_mutex_unlock(&media_thumb_mutex);
+}
+
+void media_thumb_playback_release(int handle)
+{
+	ak_thread_mutex_lock(&media_thumb_mutex);
+	if (handle >= 0 && handle == media_playback_handle_id)
+	{
+		bool invalid = handle == media_mjpeg_handle_id ? jpeg_handle_invalid : h264_handle_invalid;
+		if (!invalid && madia_thumb_task_run)
+			thumb_prepare_locked(handle);
+		media_playback_handle_id = -1;
+	}
+	ak_thread_mutex_unlock(&media_thumb_mutex);
 }
 
 bool media_thumb_device_close(void)
 {
-	printf("%s================================>\n",__func__);
-	if (madia_thumb_task_run == false)
+	ak_thread_mutex_lock(&media_thumb_mutex);
+	if (!madia_thumb_task_run)
 	{
+		ak_thread_mutex_unlock(&media_thumb_mutex);
 		return false;
 	}
-
 	madia_thumb_task_run = false;
+	media_decode_device_ready = false;
+	ak_thread_mutex_unlock(&media_thumb_mutex);
 	return true;
 }
 
-static bool jpeg_data_get(const char *file_path, unsigned char **buffer, int *size)
+static unsigned long long thumb_clock_ms(void)
 {
-	struct stat statbuf;
-	stat(file_path, &statbuf);
-	if (statbuf.st_size < 1)
+	struct timespec now;
+	if (clock_gettime(CLOCK_MONOTONIC, &now) != 0)
+		return 0;
+	return (unsigned long long)now.tv_sec * 1000 + now.tv_nsec / 1000000;
+}
+
+static bool thumb_work_remaining(unsigned long long deadline)
+{
+	unsigned long long now = thumb_clock_ms();
+	return now != 0 && now < deadline;
+}
+
+static bool thumb_read_full(int fd, off_t start, unsigned char *data, size_t size,
+		unsigned long long deadline)
+{
+	size_t read_bytes = 0;
+	while (read_bytes < size && thumb_work_remaining(deadline))
 	{
+		size_t chunk = size - read_bytes;
+		if (chunk > THUMB_READ_BYTES)
+			chunk = THUMB_READ_BYTES;
+		ssize_t received = pread(fd, data + read_bytes, chunk, start + read_bytes);
+		if (received < 0 && errno == EINTR)
+			continue;
+		if (received <= 0)
+			return false;
+		read_bytes += received;
+	}
+	return read_bytes == size;
+}
+
+static bool thumb_stream_send_checked(int handle, const unsigned char *data, int len,
+		bool complete_packet, unsigned long long deadline)
+{
+	if (handle < 0 || data == NULL || len <= 0)
 		return false;
-	}
 
-	int fd = open(file_path, O_RDONLY);
-	if (fd < 0)
+	int idle_ms = 0;
+	while (len > 0 && thumb_work_remaining(deadline))
 	{
-		return false;
-	}
+		int consumed = 0;
+		if (ak_vdec_send_stream(handle, data, len, NONBLOCK, &consumed) != 0 ||
+			consumed < 0 || consumed > len)
+			return false;
 
-	*size = statbuf.st_size;
-	*buffer = (unsigned char *)ak_mem_alloc(MODULE_ID_VDEC, *size);
-	read(fd, *buffer, *size);
-	close(fd);
-	return true;
-}
-
-void thumb_stream_send(int handle, unsigned char *pdata, int len)
-{
-	int dec_len = 0;
-	int read_len = len;
-	int send_len = 0;
-	while (read_len > 0)
-	{
-		ak_vdec_send_stream(handle, &pdata[send_len], read_len, NONBLOCK, &dec_len);
-		read_len -= dec_len;
-		send_len += dec_len;
-
-	}
-}
-
-static void thumb_frame_copy_to_bg_sysetm(struct ak_vdec_frame *frame, int x, int y, int w, int h)
-{
-	struct ak_tde_layer src, dst;
-	src.format_param = GP_FORMAT_YUV420SP;
-	src.width = frame->frame_obj.data.pitch_width;
-	src.height = frame->frame_obj.data.pitch_height;
-	src.pos_left = 0;
-	src.pos_top = 0;
-	src.pos_width = frame->width;
-	src.pos_height = frame->height;
-	ak_mem_dma_vaddr2paddr(frame->frame_obj.data.data, (unsigned long *)&src.phyaddr);
-
-	dst.format_param = GP_FORMAT_YUV420SP;
-	dst.width = LV_HOR_RES_MAX;
-	dst.height = LV_VER_RES_MAX;
-	dst.pos_left = x;
-	dst.pos_top = y;
-	dst.pos_width = w;
-	dst.pos_height = h;
-	extern unsigned long system_bg_phyaddres_get(void);
-	dst.phyaddr = system_bg_phyaddres_get();
-	ak_tde_opt_scale(&src, &dst);
-}
-static bool thumb_frame_display(int handle, int x, int y, int w, int h)
-{
-	struct ak_vdec_frame frame = {0};
-	if ((ak_vdec_get_frame(handle, &frame)) == 0)
-	{
-		thumb_frame_copy_to_bg_sysetm(&frame, x, y, w, h);
-		ak_vdec_release_frame(handle, &frame);
-		return true;
-	}
-	return false;
-}
-static bool jpeg_thumb_load(int x, int y, int w, int h, const char *file_path)
-{
-	unsigned char *jpg_buffer = NULL;
-	int jpg_size = 0;
-	if (jpeg_data_get(file_path, &jpg_buffer, &jpg_size) == false)
-	{
-		return false;
-	}
-
-	int timeout = 1000;
-
-	bool is_first = true;
-	while (timeout--)
-	{
-		if (media_decode_device_ready == false)
+		if (consumed == 0)
 		{
+			if (++idle_ms >= THUMB_SEND_IDLE_MS)
+				return false;
 			ak_sleep_ms(1);
 			continue;
 		}
+		if (complete_packet)
+			return consumed == len;
+		data += consumed;
+		len -= consumed;
+		idle_ms = 0;
+	}
+	return len == 0;
+}
 
-		if (is_first == true)
-		{
-			media_thumb_decode_clear(media_mjpeg_handle_id);
-			is_first = false;
-		}
+/* Preserve the existing playback feeder contract. */
+void thumb_stream_send(int handle, unsigned char *data, int len)
+{
+	(void)thumb_stream_send_checked(handle, data, len, false, thumb_clock_ms() + THUMB_WORK_MS);
+}
 
-		thumb_stream_send(media_mjpeg_handle_id, jpg_buffer, jpg_size);
-		if (thumb_frame_display(media_mjpeg_handle_id, x, y, w, h) == true)
-		{
-			break;
-		}
-		else
-		{
-			ak_mem_free(jpg_buffer);
-			return false;
-		}
+static bool thumb_draw_frame(int handle, struct ak_vdec_frame *frame, int x, int y, int w, int h)
+{
+	bool shown = system_bg_draw_frame(frame, x, y, w, h);
+	if (ak_vdec_release_frame(handle, frame) != 0)
+	{
+		thumb_invalidate_locked(handle);
+		return false;
+	}
+	return shown;
+}
+
+static bool thumb_wait_draw(int handle, int x, int y, int w, int h, unsigned long long deadline)
+{
+	struct ak_vdec_frame frame = {0};
+	for (int elapsed = 0; elapsed < THUMB_FRAME_WAIT_MS && thumb_work_remaining(deadline); elapsed++)
+	{
+		if (ak_vdec_get_frame(handle, &frame) == 0)
+			return thumb_draw_frame(handle, &frame, x, y, w, h);
 		ak_sleep_ms(1);
 	}
+	return false;
+}
 
-	ak_mem_free(jpg_buffer);
+static bool jpeg_thumb_load(int x, int y, int w, int h, const char *path, unsigned long long deadline)
+{
+	int fd = open(path, O_RDONLY | O_CLOEXEC | O_NONBLOCK);
+	if (fd < 0)
+		return false;
 
-	return true;
+	struct stat info;
+	unsigned char *buffer = NULL;
+	bool read_frame = false;
+	if (fstat(fd, &info) == 0 && S_ISREG(info.st_mode) && info.st_size > 0 &&
+		info.st_size <= MEDIA_MJPEG_STREAM_BYTES)
+	{
+		buffer = ak_mem_alloc(MODULE_ID_VDEC, info.st_size);
+		read_frame = buffer != NULL && thumb_read_full(fd, 0, buffer, info.st_size, deadline);
+	}
+	close(fd);
+
+	bool submitted = false;
+	int handle = -1;
+	if (read_frame && thumb_work_remaining(deadline))
+	{
+		handle = media_thumb_decoder_get_locked(MJPEG_ENC_TYPE);
+		submitted = handle >= 0 && thumb_prepare_locked(handle) &&
+			thumb_stream_send_checked(handle, buffer, info.st_size, true, deadline);
+	}
+	if (buffer != NULL)
+		ak_mem_free(buffer);
+	return submitted && thumb_wait_draw(handle, x, y, w, h, deadline);
 }
 
 static bool video_thumb_wait_ready(void)
@@ -372,128 +452,136 @@ static bool video_thumb_wait_ready(void)
 	int timeout = 1000;
 	while (timeout--)
 	{
-		if (media_decode_device_ready == true)
-		{
-			return true;
-		}
+		ak_thread_mutex_lock(&media_thumb_mutex);
+		bool ready = media_decode_device_ready;
+		bool running = madia_thumb_task_run;
+		ak_thread_mutex_unlock(&media_thumb_mutex);
+		if (!running) return false;
+		if (ready) return true;
 		ak_sleep_ms(1);
 	}
 	return false;
 }
-static bool video_thumb_load(int x, int y, int w, int h, const char *file_path)
+
+/* Recorded H264 uses Annex B. Prime the decoder with SPS/PPS, then wait for
+ * the first IDR before presenting an output. Both start code sizes occur. */
+enum { H264_PARAMETERS = 1, H264_IDR = 2 };
+
+static unsigned int h264_packet_roles(const unsigned char *buffer, size_t length)
 {
-	printf("%s ======================***********************************\n",__func__);
-	avi_t *avi_file = AVI_open_input_file(file_path, 1);
-	if (avi_file == NULL)
+	unsigned int roles = 0;
+	for (size_t i = 0; i + 3 < length; i++)
 	{
-		printf("%s %d  %s\n", __func__, __LINE__, file_path);
-		return false;
-	}
-
-	int *handle_id = NULL;
-	char *format = AVI_video_compressor(avi_file);
-	if (strcmp(format, "H264") == 0)
-	{
-		handle_id = &media_h264_handle_id;
-	}
-	else if (strcmp(format, "MJPG") == 0)
-	{
-		handle_id = &media_mjpeg_handle_id;
-	}
-
-	int iskeyframe;
-	int total = AVI_video_frames(avi_file);
-
-	char *frame_buffer = NULL;
-	int i = 0;
-	bool is_first = true;
-
-	for (i = 0; i < total; i++)
-	{
-		if (AVI_set_video_position(avi_file, i) != 0)
-		{
-			break;
-		}
-
-		int frame_size = AVI_frame_size(avi_file, i);
-
-		if (frame_size <= 0)
-		{
+		if (buffer[i] != 0 || buffer[i + 1] != 0 || buffer[i + 2] != 1)
 			continue;
-		}
-		frame_buffer = (char *)ak_mem_alloc(MODULE_ID_VDEC, frame_size);
-		if (frame_buffer == NULL)
-		{
-			break;
-		}
-
-		if (AVI_read_frame(avi_file, frame_buffer, &iskeyframe) < 0)
-		{
-			break;
-		}
-
-		if (video_thumb_wait_ready() == false)
-		{
-			break;
-		}
-
-		if (is_first == true)
-		{
-			media_thumb_decode_clear(*handle_id);
-			is_first = false;
-		}
-		thumb_stream_send(*handle_id, (unsigned char *)frame_buffer, frame_size);
-		ak_mem_free(frame_buffer);
-		frame_buffer = NULL;
-		if (thumb_frame_display(*handle_id, x, y, w, h) == true)
-		{
-			break;
-		}
+		unsigned int nal = buffer[i + 3] & 31;
+		if (nal == 5)
+			return roles | H264_IDR;
+		if (nal == 7 || nal == 8)
+			roles |= H264_PARAMETERS;
 	}
-
-	if (frame_buffer != NULL)
-	{
-		ak_mem_free(frame_buffer);
-	}
-	AVI_close(avi_file);
-	printf("%s ======================***********************************\n",__func__);
-	return true;
+	return roles;
 }
+
+static bool video_thumb_load(int x, int y, int w, int h, const char *path, unsigned long long deadline)
+{
+	avi_t *avi = AVI_open_input_file(path, 0);
+	if (avi == NULL)
+		return false;
+
+	int handle = -1;
+	size_t limit = 0;
+	bool started = false;
+	const char *format = AVI_video_compressor(avi);
+	if (format != NULL && strcmp(format, "H264") == 0)
+	{
+		handle = media_thumb_decoder_get_locked(H264_ENC_TYPE);
+		limit = MEDIA_H264_STREAM_BYTES;
+	}
+	else if (format != NULL && strcmp(format, "MJPG") == 0)
+	{
+		handle = media_thumb_decoder_get_locked(MJPEG_ENC_TYPE);
+		limit = MEDIA_MJPEG_STREAM_BYTES;
+		started = true;
+	}
+
+	bool shown = false;
+	unsigned char *buffer = NULL;
+	size_t capacity = 0;
+	if (handle < 0 || !thumb_work_remaining(deadline) || !thumb_prepare_locked(handle))
+		goto finish;
+
+	struct ak_vdec_frame frame = {0};
+	while (thumb_work_remaining(deadline))
+	{
+		off_t offset;
+		size_t length;
+		int chunk = AVI_next_video_chunk(avi, &offset, &length);
+		if (chunk < 0)
+			break;
+		if (chunk == 0)
+		{
+			if (started && ak_vdec_end_stream(handle) == 0)
+				shown = thumb_wait_draw(handle, x, y, w, h, deadline);
+			break;
+		}
+		if (chunk != 1 || length == 0)
+			continue;
+		if (length > limit)
+			break;
+
+		if (capacity < length)
+		{
+			if (buffer != NULL)
+				ak_mem_free(buffer);
+			buffer = ak_mem_alloc(MODULE_ID_VDEC, length);
+			if (buffer == NULL)
+				break;
+			capacity = length;
+		}
+		if (!thumb_read_full(avi->fdes, offset, buffer, length, deadline))
+			break;
+
+		if (!started)
+		{
+			unsigned int roles = h264_packet_roles(buffer, length);
+			if (roles == 0)
+				continue;
+			started = (roles & H264_IDR) != 0;
+		}
+		if (!thumb_stream_send_checked(handle, buffer, length, true, deadline))
+			break;
+		if (started && ak_vdec_get_frame(handle, &frame) == 0)
+		{
+			shown = thumb_draw_frame(handle, &frame, x, y, w, h);
+			break;
+		}
+	}
+
+finish:
+	if (buffer != NULL)
+		ak_mem_free(buffer);
+	AVI_close(avi);
+	return shown;
+}
+
 bool media_thumb_load(int x, int y, int w, int h, const char *file_path)
 {
-	char *p = strrchr(file_path, '.');
-	if (p == NULL)
-	{
+	const char *suffix = file_path ? strrchr(file_path, '.') : NULL;
+	if (suffix == NULL)
 		return false;
-	}
-
-	int str_len = strlen(p);
-	if (str_len != 4)
-	{
+	bool jpeg = strcasecmp(suffix, ".jpg") == 0;
+	if ((!jpeg && strcasecmp(suffix, ".avi") != 0) || !video_thumb_wait_ready())
 		return false;
-	}
 
-	if (video_thumb_wait_ready() == false)
-	{
-		return false;
-	}
-
-	bool reslut = true;
 	ak_thread_mutex_lock(&media_thumb_mutex);
-	if (media_decode_device_ready == false)
+	bool shown = false;
+	if (media_decode_device_ready && madia_thumb_task_run)
 	{
-		ak_thread_mutex_unlock(&media_thumb_mutex);
-		return reslut;
-	}
-
-	if ((p[1] == 'j') || (p[1] == 'J'))
-	{
-		reslut = jpeg_thumb_load(x, y, w, h, file_path);
-	}
-	else if ((p[1] == 'A') || (p[1] == 'a'))
-	{
-		reslut = video_thumb_load(x, y, w, h, file_path);
+		unsigned long long deadline = thumb_clock_ms() + THUMB_WORK_MS;
+		shown = jpeg ? jpeg_thumb_load(x, y, w, h, file_path, deadline) :
+			video_thumb_load(x, y, w, h, file_path, deadline);
 	}
 	ak_thread_mutex_unlock(&media_thumb_mutex);
-	return reslut;
+	return shown;
 }

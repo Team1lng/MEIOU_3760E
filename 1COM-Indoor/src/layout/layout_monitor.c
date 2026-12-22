@@ -1,5 +1,7 @@
 #include "layout_define.h"
 #include "leo_api.h"
+#include "monitor_exit_trace.h"
+#include "../lv_drivers/lv_port_indev.h"
 
 extern bool wifi_control;
 static void monitor_Lock_1_btn_up(lv_obj_t *obj);
@@ -32,6 +34,13 @@ typedef enum monitor_module_list
 };
 
 bool get_outdoor_talk_state(MONITOR_CH ch);
+static bool local_talk_hangup;
+static void monitor_clear_exit_talk_busy(MONITOR_CH ch)
+{
+	if (ch != MON_CH_DOOR_1 && ch != MON_CH_DOOR_2)
+		return;
+	outdoor_set_talk_busy(ch == MON_CH_DOOR_1 ? DEVICE_OUTDOOR_1 : DEVICE_OUTDOOR_2, false);
+}
 extern bool is_talking; // 正在接听
 static bool is_tuya_talking = false;
 extern void network_event_register(event_pro_callback handle);
@@ -42,6 +51,8 @@ static bool record_message_ing = false;
 static lv_task_t *montior_talk_task_t = NULL;
 static void monitor_enter_ui_different_processing(void);
 static void monitor_record_label_display(bool is_record_video, bool hide);
+static void monitor_time_task(struct _lv_task_t *task_t);
+static void auto_record_task(lv_task_t *task_t);
 
 bool is_light_status_on(void);
 
@@ -50,7 +61,8 @@ static void monitor_click_up(lv_obj_t *obj);
 
 static void monitor_Lock_2_btn_up(lv_obj_t *obj);
 
-static void monitor_light_control(bool open);
+extern unsigned long long os_get_ms(void);
+static void monitor_light_control(MONITOR_CH channel, bool open);
 
 static void monitor_call_extern_func(unsigned long arg1, unsigned long arg2);
 /*
@@ -99,16 +111,7 @@ static void monitor_video_mode_open(bool fb_video_enable)
 	lv_disp_set_bg_opa(lv_disp_get_default(), LV_OPA_TRANSP);
 	// system_bg_fill_color(0x00, 0, 0, 1024, 600); //填充颜色
 	video_raw_clear();
-	fb_video_mode_enable(fb_video_enable); // 打开
-}
-
-static void monitor_video_mode_close(void)
-{
-	Debug("==============monitor_video_mode_close====>>>>\n\n\n");
-	fb_video_mode_enable(false);
-	monitor_close();
-	monitor_ring_timeout_val = 0;
-	audio_play_stop_set();
+	fb_video_mode_enable(fb_video_enable && get_video_decode_state()); // 打开
 }
 
 static void monitor_record_jpeg_callback(unsigned long arg1, unsigned long arg2)
@@ -433,7 +436,7 @@ void tuya_event_inside_proc(unsigned long arg1, unsigned long arg2)
 	case TUYA_EVENT_LIGHT_ON:
 	{
 		Debug("TUYA_EVENT_LIGHT_ON ====================+>>>>\n\n\n");
-		monitor_light_control(arg2);
+		monitor_light_control(monitor_channel_get(), arg2);
 		break;
 	}
 		/*开锁*/
@@ -553,6 +556,7 @@ void tuya_event_inside_proc(unsigned long arg1, unsigned long arg2)
 		// 	monitor_tuya_exit_task_t = lv_task_create(monitor_tuya_exit_task, 500, LV_TASK_PRIO_HIGH, NULL);
 
 		send_monitor_hang_cmd();
+		monitor_clear_exit_talk_busy(monitor_channel_get());
 		monitor_channel_set(MON_CH_NONE);
 		goto_layout(pLAYOUT(standby));
 	}
@@ -584,10 +588,7 @@ void tuya_event_inside_proc(unsigned long arg1, unsigned long arg2)
 	break;
 	case TUYA_EVENT_MQTT_OFFLINE:
 	{
-		if (user_data_get()->wifi.wifi_connect_flag)
-		{
-			system("/app/app/hi3881_reload.sh");
-		}
+		wifi_recover(true);
 	}
 	break;
 	default:
@@ -683,10 +684,7 @@ void tuya_event_extern_proc(unsigned long arg1, unsigned long arg2)
 	break;
 	case TUYA_EVENT_MQTT_OFFLINE:
 	{
-		if (user_data_get()->wifi.wifi_connect_flag)
-		{
-			system("/app/app/hi3881_reload.sh");
-		}
+		wifi_recover(true);
 	}
 	break;
 	default:
@@ -793,6 +791,11 @@ static int set_monitor_brightness(int bri)
 }
 static void monitor_enter_parameter_init(void)
 {
+#if PERF_TRACE_EXIT_PHASE_USAGE
+	monitor_exit_task_register((uintptr_t)monitor_timer_task, "monitor_timer");
+	monitor_exit_task_register((uintptr_t)monitor_time_task, "monitor_time");
+	monitor_exit_task_register((uintptr_t)auto_record_task, "auto_record");
+#endif
 	if (is_sdcard_insert() == false)
 	{
 		user_data_get()->door1.message_sw = user_data_get()->door2.message_sw = false;
@@ -870,6 +873,73 @@ static void monitor_record_label_display(bool is_record_video, bool hide)
 	}
 }
 
+/* The control build keeps the same measurements with prewarming disabled. */
+#ifndef MEIOU_MONITOR_EXIT_PREWARM
+#define MEIOU_MONITOR_EXIT_PREWARM 1
+#endif
+
+static bool monitor_manual_exit_active(void)
+{
+	/* The current page can switch to a remote call without recreating its buttons. */
+	return current_layout_get() == pLAYOUT(monitor) && monitor_enter_way_get() == MONITOR_ENTER_MANUAL;
+}
+
+#if MEIOU_MONITOR_EXIT_PREWARM && LV_IMG_CACHE_DEF_SIZE
+static const rom_bin_info *pending_exit_icon;
+static unsigned long long monitor_prewarm_last_ms;
+#define MONITOR_PREWARM_INTERVAL_MS 4000
+
+static bool monitor_open_exit_icon(const rom_bin_info *icon)
+{
+#if !LV_MEM_CUSTOM && LV_USE_ASSERT_MEM
+	/* The file-source decoder needs one small LVGL allocation for its ROM
+	 * descriptor. An optional warm-up must not hit its fatal OOM assertion. */
+	lv_mem_monitor_t memory;
+	lv_mem_monitor(&memory);
+	if (memory.free_biggest_size < sizeof(*icon))
+		return false;
+#endif
+	/* The monitor's pressed ROM pattern is unrecolored. Take the cache key
+	 * from the same defaults used by lv_obj_design. The cache owns the pixels. */
+	lv_draw_rect_dsc_t rect;
+	lv_draw_rect_dsc_init(&rect);
+	return _lv_img_cache_open(icon, rect.pattern_recolor) != NULL;
+}
+
+static void monitor_exit_icon_prewarm(void)
+{
+	if (!pending_exit_icon)
+		return;
+	if (current_layout_get() != pLAYOUT(monitor) || monitor_enter_way_get() != MONITOR_ENTER_MANUAL) {
+		pending_exit_icon = NULL;
+		monitor_prewarm_last_ms = 0;
+		return;
+	}
+	const int64_t flip_us = disp_layout_first_flip_us(CLOCK_MONOTONIC);
+	if (flip_us <= 0 || lv_port_touch_pending())
+		return;
+
+	const unsigned long long now_ms = os_get_ms();
+	const bool repeat = monitor_prewarm_last_ms != 0;
+	if (repeat && now_ms - monitor_prewarm_last_ms < MONITOR_PREWARM_INTERVAL_MS)
+		return;
+	monitor_prewarm_last_ms = now_ms;
+
+	const rom_bin_info *icon = pending_exit_icon;
+#if PERF_TRACE_VERBOSE
+	perf_trace_stamp start = perf_trace_now();
+	bool ready = monitor_open_exit_icon(icon);
+	if (repeat)
+		standby_resource_prewarm();
+	monitor_touch_trace_prewarm(flip_us, start, perf_trace_now(), ready);
+#else
+	monitor_open_exit_icon(icon);
+	if (repeat)
+		standby_resource_prewarm();
+#endif
+}
+#endif
+
 static lv_task_t *monitor_time_ptask = NULL;
 static void monitor_time_task(struct _lv_task_t *task_t)
 {
@@ -889,6 +959,16 @@ static void monitor_time_task(struct _lv_task_t *task_t)
 		lv_label_set_text_fmt(time_label, "%02d/%02d  %02d %02d", date.month + 1, date.day + 1, date.hour, date.minute);
 	}
 	lv_obj_align(time_label, time_label->parent, LV_ALIGN_CENTER, -150, 0);
+#if MEIOU_MONITOR_EXIT_PREWARM && LV_IMG_CACHE_DEF_SIZE
+	monitor_exit_icon_prewarm();
+#endif
+#if PERF_TRACE_VERBOSE && PERF_TRACE_EXIT_MEMORY && PERF_TRACE_EXIT_SIGNAL_PIN
+	if (monitor_signal_pin_pending() && monitor_manual_exit_active()) {
+		const int64_t flip_us = disp_layout_first_flip_us(CLOCK_MONOTONIC);
+		if (flip_us > 0 && !lv_port_touch_pending())
+			monitor_signal_pin(flip_us);
+	}
+#endif
 }
 
 static void monitor_2_head_create(void)
@@ -1055,6 +1135,8 @@ static void monitor_snap_photo_btn_up(lv_obj_t *obj)
 	if (!get_video_data_display_state())
 		return;
 
+	if (sdcard_is_scanning())
+		return;
 	if (is_sdcard_insert() == false)
 	{
 		if (sdcard_insert_msg_box == NULL)
@@ -1122,6 +1204,8 @@ static void monitor_record_video_btn_up(lv_obj_t *obj)
 	if (!get_video_data_display_state())
 		return;
 
+	if (sdcard_is_scanning())
+		return;
 	if (is_sdcard_insert() == false)
 	{
 		if (sdcard_insert_msg_box == NULL)
@@ -1582,39 +1666,153 @@ static void monitor_talk_btn_create(Controls_location coordinate)
 	lv_obj_set_id(btn, 7);
 }
 
+static void monitor_hand_btn_down(lv_obj_t *obj)
+{
+	if (monitor_manual_exit_active())
+		_lv_indev_recheck_after_press(obj, lv_port_touch_recheck);
+}
+
+static void monitor_prepare_local_hangup(void)
+{
+	MONITOR_CH ch = monitor_channel_get();
+	MONITOR_ENTER_WAY way = monitor_enter_way_get();
+	local_talk_hangup = is_talking && !is_tuya_talking &&
+		(way == MONITOR_ENTER_MANUAL || way == MONITOR_ENTER_CALL) &&
+		(ch == MON_CH_DOOR_1 || ch == MON_CH_DOOR_2);
+	if (local_talk_hangup)
+		outdoor_note_local_hangup(ch == MON_CH_DOOR_1 ? DEVICE_OUTDOOR_1 : DEVICE_OUTDOOR_2);
+}
+
 static void monitor_hand_btn_up(lv_obj_t *obj)
 {
-	extern INT_T tuya_ipc_get_client_online_num();
-	send_monitor_hang_cmd();
+#if PERF_TRACE_VERBOSE
+	perf_trace_stamp exit_perf[5];
+	struct monitor_hang_timing hang;
+	const perf_trace_stamp callback = perf_trace_now();
+#if PERF_TRACE_EXIT_USAGE
+	if (obj)
+		monitor_exit_usage_mark(MON_EXIT_CALLBACK, callback);
+#endif
+	if (obj && monitor_exit_trace_recording())
+		monitor_touch_trace_freeze(obj);
+#if PERF_TRACE_EXIT_USAGE
+	if (obj)
+		monitor_exit_usage_mark(MON_EXIT_BEFORE_LOG, perf_trace_now());
+#endif
+#if PERF_TRACE_EXIT_MEMORY && !PERF_TRACE_EXIT_USAGE
+	/* The manual touch is printed by the standby report worker. */
+	if (!obj || !monitor_exit_trace_recording() || monitor_enter_way_get() != MONITOR_ENTER_MANUAL)
+#endif
+		printf("[PERF_DIAG] monitor exit callback source=%s mono_us=%lld\n",
+		       obj ? "touch" : "key", perf_trace_us(0, callback.wall_ns));
+#if PERF_TRACE_EXIT_USAGE
+	if (obj)
+		monitor_exit_usage_mark(MON_EXIT_AFTER_LOG, perf_trace_now());
+#endif
+	bool manual_touch = obj && monitor_enter_way_get() == MONITOR_ENTER_MANUAL;
+	exit_perf[0] = perf_trace_now();
+#endif
+	/* 必须早于发包，避免覆盖挂断后立即到达的空闲心跳或新呼叫。 */
+	monitor_prepare_local_hangup();
+#if PERF_TRACE_VERBOSE
+	if (manual_touch) {
+		hang.start = exit_perf[0];
+#if PERF_TRACE_EXIT_USAGE
+		monitor_exit_usage_mark(MON_EXIT_HANG, hang.start);
+#endif
+		send_monitor_hang_cmd_traced(&hang);
+	} else
+#endif
+		send_monitor_hang_cmd();
+#if PERF_TRACE_VERBOSE
+	exit_perf[1] = perf_trace_now();
+#if PERF_TRACE_EXIT_USAGE
+	if (manual_touch)
+		monitor_exit_usage_mark(MON_EXIT_HUNG, exit_perf[1]);
+#endif
+#endif
 
 	outdoor_order_set(NET_COMMON_CMD_NONE);
+#if PERF_TRACE_VERBOSE
+	exit_perf[2] = perf_trace_now();
+#endif
 
 	if (monitor_enter_way_get() != MONITOR_ENTER_TUYA)
+	{
+#if PERF_TRACE_VERBOSE
+		exit_perf[3] = perf_trace_now();
+		if (manual_touch) {
+			hang.returned = exit_perf[1];
+#if PERF_TRACE_EXIT_USAGE
+			monitor_exit_usage_mark(MON_EXIT_LAYOUT, exit_perf[3]);
+#endif
+			monitor_exit_trace_arm(callback, &hang);
+		}
+#endif
 		goto_layout(pLAYOUT(standby)); // 页面跳转
+#if PERF_TRACE_VERBOSE
+		exit_perf[4] = perf_trace_now();
+		const char *names[] = {"hang_send", "order_clear", "route_check", "goto_layout"};
+		monitor_exit_group("local monitor exit", names, exit_perf, 4);
+#endif
+	}
 }
 
 static void monitor_hand_up_btn_create(Controls_location coordinate)
 {
-	static btn_data btn_data = btn_data_create(NULL, monitor_hand_btn_up, NULL);
+	static btn_data btn_data = btn_data_create(monitor_hand_btn_down, monitor_hand_btn_up, NULL);
 	static rom_bin_info info = rom_bin_info_get(ROM_RES_MONITOR_HOLDUP_UNFOCUS_PNG);
 	static rom_bin_info info1 = rom_bin_info_get(ROM_RES_MONITOR_HOLDUP_FOCUS_PNG);
 	lv_obj_t *btn = home_btn_create_1(coordinate, NULL, &btn_data, &info, &info1);
 	lv_obj_set_id(btn, 8);
+#if MEIOU_MONITOR_EXIT_PREWARM && LV_IMG_CACHE_DEF_SIZE
+	pending_exit_icon = monitor_enter_way_get() == MONITOR_ENTER_MANUAL ? &info1 : NULL;
+	monitor_prewarm_last_ms = 0;
+#endif
+#if LV_USE_PATTERN && LV_IMG_CACHE_DEF_SIZE
+	_lv_draw_rect_set_cached_pattern(&info1, monitor_manual_exit_active);
+#endif
+#if PERF_TRACE_VERBOSE
+	monitor_touch_trace_exit_pattern(btn, &info1);
+#if PERF_TRACE_EXIT_MEMORY
+	if (btn && monitor_exit_trace_recording()) {
+		const uintptr_t sites[MEM_SITE_COUNT] = {
+			[MEM_SIGNAL] = (uintptr_t)lv_obj_get_signal_cb(btn),
+			[MEM_EVENT] = (uintptr_t)lv_obj_get_event_cb(btn),
+			[MEM_DOWN] = (uintptr_t)monitor_hand_btn_down,
+			[MEM_UP] = (uintptr_t)monitor_hand_btn_up,
+			[MEM_STATE] = (uintptr_t)lv_obj_add_state,
+			[MEM_RECHECK] = (uintptr_t)_lv_indev_recheck_after_press,
+		};
+		monitor_memory_start(sites);
+	}
+#endif
+#endif
 }
 
 // static char monitor_light_flag = 0;
-static void monitor_light_control(bool open)
+static void monitor_light_control(MONITOR_CH channel, bool open)
 {
-	network_cmd_data data;
-	data.device = monitor_channel_get() == MON_CH_DOOR_1 ? DEVICE_OUTDOOR_1 : monitor_channel_get() == MON_CH_DOOR_2 ? DEVICE_OUTDOOR_2
+	network_cmd_data data = {0};
+	data.device = channel == MON_CH_DOOR_1 ? DEVICE_OUTDOOR_1 : channel == MON_CH_DOOR_2 ? DEVICE_OUTDOOR_2
 																													 : DEVICE_UNKONW;
 	data.cmd = NET_COMMON_CMD_LIGHT;
 	data.arg1 = open ? 1 : 0;
 	network_send_cmd_data(&data);
-	printf("%s ==========================+++++>%d\n", __func__, monitor_channel_get());
+	printf("%s ==========================+++++>%d\n", __func__, channel);
 
 	if (tuya_ipc_register_status_get() == E_IPC_ACTIVEATED)
-		tuya_dp_138_response_light_switch(open);
+	{
+#if PERF_TRACE_VERBOSE
+		unsigned long long start = os_get_ms();
+#endif
+		int result = tuya_dp_138_response_light_switch(open);
+#if PERF_TRACE_VERBOSE
+		Debug("[PERF] light DP 138: rc=%d, %llu ms\n", result, os_get_ms() - start);
+#else
+		(void)result;
+#endif
+	}
 }
 
 #if 0
@@ -1630,7 +1828,7 @@ static void monitor_light_btn_up(lv_obj_t *obj)
 		lv_obj_set_style_local_pattern_image(btn, LV_OBJ_PART_MAIN, LV_STATE_PRESSED, &info1);
 
 		//开灯
-		monitor_light_control(true);
+		monitor_light_control(monitor_channel_get(), true);
 		// tuya_dp_138_response_light(true);
 		monitor_light_flag = 1;
 	}
@@ -1642,7 +1840,7 @@ static void monitor_light_btn_up(lv_obj_t *obj)
 		lv_obj_set_style_local_pattern_image(btn, LV_OBJ_PART_MAIN, LV_STATE_FOCUSED, &info1);
 		lv_obj_set_style_local_pattern_image(btn, LV_OBJ_PART_MAIN, LV_STATE_PRESSED, &info1);
 		//关灯
-		monitor_light_control(false);
+		monitor_light_control(monitor_channel_get(), false);
 		// tuya_dp_138_response_light(false);
 		monitor_light_flag = 0;
 	}
@@ -2032,7 +2230,7 @@ void monitor_auto_record_pictrue(bool only_send_tuya)
 	}
 	else
 	{
-		if (is_sdcard_insert() == false)
+		if (media_record_local_ready() == false)
 		{
 			if (tuya_ipc_register_status_get() == E_IPC_ACTIVEATED)
 			{
@@ -2072,7 +2270,7 @@ void monitor_auto_record_pictrue(bool only_send_tuya)
 }
 void monitor_auto_record_video(void)
 {
-	if (is_sdcard_insert() == false)
+	if (media_record_local_ready() == false)
 	{
 		return;
 	}
@@ -2278,18 +2476,50 @@ static void LAYOUT_ENETER_FUNC(monitor)
 // 退出
 static void LAYOUT_QUIT_FUNC(monitor)
 {
+	perf_trace_stamp perf[8];
+	perf[0] = perf_trace_now();
+#if MEIOU_MONITOR_EXIT_PREWARM && LV_IMG_CACHE_DEF_SIZE
+	pending_exit_icon = NULL;
+	monitor_prewarm_last_ms = 0;
+#endif
+#if LV_USE_PATTERN && LV_IMG_CACHE_DEF_SIZE
+	_lv_draw_rect_set_cached_pattern(NULL, NULL);
+#endif
+#if PERF_TRACE_VERBOSE
+	unsigned long long _perf_t0 = os_get_ms(), _perf_t1 = 0;
+#endif
 	Debug("============================>>>\n");
 
 	extern void main_device_monitor_busy_func(unsigned long arg1, unsigned long arg2);
 	device_monitor_busy_register(main_device_monitor_busy_func);
-	record_video_stop(0x00); // 停止录像
 
 	lv_area_t area[] = {{0, 0, 1024, 600}};
 	gui_draw_area_set(area, sizeof(area) / sizeof(lv_area_t));
 
-	monitor_light_control(false); // 确保灯光关闭
+	const MONITOR_CH exit_channel = monitor_channel_get();
 
-	monitor_video_mode_close(); // 监控和声音关闭
+	perf[1] = perf_trace_now();
+#if PERF_TRACE_VERBOSE
+	_perf_t1 = os_get_ms();
+#endif
+	fb_video_mode_enable(false);
+	monitor_ring_timeout_val = 0;
+	audio_play_stop_set();
+	if (is_tuya_talking || is_talking)
+	{
+		send_monitor_talk_cmd(false);
+	}
+	perf[2] = perf_trace_now();
+	monitor_close_async(exit_channel);
+	/* 本机主动挂断不改写真实忙线位，快捷操作仍按门口机状态判断。 */
+	if (!local_talk_hangup)
+		monitor_clear_exit_talk_busy(exit_channel);
+	local_talk_hangup = false;
+	perf[3] = perf_trace_now();
+#if PERF_TRACE_VERBOSE
+	Debug("[PERF] monitor shutdown request %llu ms\n", os_get_ms() - _perf_t1);
+#endif
+	perf[4] = perf_trace_now();
 
 	if (sdcard_insert_msg_box != NULL)
 	{
@@ -2364,12 +2594,6 @@ static void LAYOUT_QUIT_FUNC(monitor)
 
 	is_monitor_call = false;
 
-	audio_talk_close(true); // 音频关闭
-	if (is_tuya_talking || is_talking)
-	{
-		send_monitor_talk_cmd(false);
-	}
-
 	is_talking = false;
 	is_talked = false;
 	is_tuya_talking = false;
@@ -2395,14 +2619,24 @@ static void LAYOUT_QUIT_FUNC(monitor)
 	need_load_bg_flag = true;
 	layout_is_monitor = 0;
 
+	perf[5] = perf_trace_now();
 	user_data_save();
+	perf[6] = perf_trace_now();
 
 	backlight_open(true, false, user_data_get()->other.brightness);
 	talk_led_gpio_control(false);
 	unlock_led_gpio_control(false);
 	monitor_enter_way_set(MONITOR_ENTER_NONE);
+	perf[7] = perf_trace_now();
 
+#if PERF_TRACE_VERBOSE
+	Debug("[PERF] LAYOUT_QUIT_FUNC(monitor) 总耗时 %llu ms\n", os_get_ms() - _perf_t0);
+#endif
 	Debug("============================>>>\n");
+	/* The request wrapper includes its nested trace output; compare its inner
+	 * shutdown request stages and shutdown diagnostics output separately. */
+	const char *names[] = {"setup", "plane_talk", "request_incl_trace", "legacy_log", "ui_cleanup", "save_request", "gpio"};
+	monitor_exit_group("monitor quit", names, perf, 7);
 }
 
 static void monitor_chime_task(struct _lv_task_t *task_t)
@@ -2440,7 +2674,7 @@ static void monitor_ring_time_task(struct _lv_task_t *task_t)
 			if (monitor_channel_get() < MON_CH_CCTV_1)
 			{
 				door_info curr_monitor_ch = monitor_channel_get() == MON_CH_DOOR_1 ? user_data_get()->door1 : user_data_get()->door2;
-				if (is_sdcard_insert() && curr_monitor_ch.message_sw && record_message_ing == false && is_talked == false && monitor_enter_way_get() == MONITOR_ENTER_CALL) // 门口机呼叫监控时间结束且未接听则进入录制留言操作
+				if (media_record_local_ready() && curr_monitor_ch.message_sw && record_message_ing == false && is_talked == false && monitor_enter_way_get() == MONITOR_ENTER_CALL) // 门口机呼叫监控时间结束且未接听则进入录制留言操作
 				{
 					int free_space = sd_free_space_insufficient();
 					if (free_space > 200)
@@ -2728,7 +2962,7 @@ static void monitor_call_extern_func(unsigned long arg1, unsigned long arg2)
 			monitor_ring_time_ptask = lv_task_create(monitor_ring_time_task, 500, LV_TASK_PRIO_HIGH, NULL);
 			lv_task_ready(monitor_ring_time_ptask);
 		}
-		else if (user_data_get()->other.model == NOT_AT_HOME_PATTERN && is_sdcard_insert() && (monitor_enter_way_get() != MONITOR_ENTER_ALARM))
+		else if (user_data_get()->other.model == NOT_AT_HOME_PATTERN && media_record_local_ready() && (monitor_enter_way_get() != MONITOR_ENTER_ALARM))
 		{
 			int free_space = sd_free_space_insufficient();
 			if (free_space > 200)
@@ -2782,7 +3016,7 @@ static void monitor_call_extern_func(unsigned long arg1, unsigned long arg2)
 			monitor_ring_time_ptask = lv_task_create(monitor_ring_time_task, 500, LV_TASK_PRIO_HIGH, NULL);
 			lv_task_ready(monitor_ring_time_ptask);
 		}
-		else if (user_data_get()->other.model == NOT_AT_HOME_PATTERN && is_sdcard_insert() && (monitor_enter_way_get() != MONITOR_ENTER_ALARM))
+		else if (user_data_get()->other.model == NOT_AT_HOME_PATTERN && media_record_local_ready() && (monitor_enter_way_get() != MONITOR_ENTER_ALARM))
 		{
 			int free_space = sd_free_space_insufficient();
 			if (free_space > 200)
@@ -2919,7 +3153,7 @@ static void monitor_call_inside_action(MONITOR_CH ch, unsigned long arg2)
 			}
 		}
 	}
-	else if (user_data_get()->other.model == NOT_AT_HOME_PATTERN && is_sdcard_insert() && arg2)
+	else if (user_data_get()->other.model == NOT_AT_HOME_PATTERN && media_record_local_ready() && arg2)
 	{
 		int free_space = sd_free_space_insufficient();
 		if (free_space > 200)
@@ -3006,7 +3240,7 @@ static void monitor_call_inside_func(unsigned long arg1, unsigned long arg2)
 			auto_record_task_t = lv_task_create(auto_record_task, 2000, LV_TASK_PRIO_HIGH, NULL);
 		}
 	}
-	if (!is_sdcard_insert())
+	if (!media_record_local_ready())
 	{
 		if (tuya_ipc_register_status_get() == E_IPC_ACTIVEATED)
 		{

@@ -1,7 +1,7 @@
 #ifndef _VIDEO_DECODE_H_
 #define _VIDEO_DECODE_H_
 #include "stdbool.h"
-#include "ak_common_graphics.h"
+#include "video_raw.h"
 #include"leo_api.h"
 
 #define DECODE_WIDTH 1920 // 1024
@@ -12,6 +12,8 @@ void video_decode_init(void);
 
 bool video_decode_open(char, int src_width, int src_height);
 
+/* Request only. The shutdown worker still owns join, EOS and SDK close. */
+void video_decode_request_stop(void);
 bool video_decode_close(void);
 
 bool get_video_decode_state(void);
@@ -20,21 +22,7 @@ bool video_decode_push(char, unsigned char *data, int len);
 
 bool video_decode_queue_reset(void);
 
-void video_raw_color_rect(int color,int w,int h,int pos_x,int pos_w);
-
-void video_raw_clear(void);
-
 bool video_decode_resolution_contrast(int src_width, int src_height);
-
-void video_raw_init(void);
-
-bool video_raw_lcd_push(unsigned char *addres, unsigned long phy, int width, int height, int pixel_width, int pixel_height, AK_GP_FORMAT format);
-
-// bool video_raw_push(unsigned char* addres,unsigned long phy,int width,int height);
-
-unsigned char *video_raw_lcd_get(unsigned long long *timestamp);
-
-void video_raw_release_all(void);
 
 bool jpg_record(const char *file_path, char record_mode);
 

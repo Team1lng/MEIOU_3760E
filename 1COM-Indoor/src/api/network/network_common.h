@@ -208,8 +208,15 @@ int get_outdoor_version(network_device ch);
 bool get_outdoor_finerger_status(network_device ch);
 
 door_staus_info *get_outdoor_info(int ch);
+void outdoor_set_talk_busy(network_device device, bool busy);
+void outdoor_note_local_hangup(network_device device);
+bool outdoor_busy_blocks_home(network_device device);
 
 bool network_send_cmd_data(network_cmd_data *package);
+#if PERF_TRACE_VERBOSE
+struct monitor_hang_timing;
+bool network_send_cmd_data_traced(network_cmd_data *package, struct monitor_hang_timing *trace);
+#endif
 
 bool device_enable_state_get(network_device device);
 void device_enable_state_set(network_device device, bool *enable);
@@ -225,6 +232,10 @@ bool network_video_send_package_close(void);
 
 bool network_video_receive_package_open(unsigned long id);
 bool network_video_receive_package_close(void);
+/* Stop accepting packets without waiting for the decoder transfer lock. */
+bool network_video_receive_package_stop(void);
+bool network_video_workers_running(void);
+bool network_audio_workers_running(void);
 int curr_network_video_receive_eth_id_get(void);
 
 bool network_audio_send_package_open(unsigned long id);

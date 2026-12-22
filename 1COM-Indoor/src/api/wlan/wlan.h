@@ -29,6 +29,9 @@ typedef struct {
 void wifi_usb_module_init(void);
 
 bool wifi_usb_module_enable(void);
+bool wifi_reconnect_allowed(void);
+int Wlan0UsesRtl8188(void);
+int Wlan0HealthCheck(int interval, int fail_count, void (*fail_handler)(void *));
 
 bool create_check_wlan_task(void);//创建检查wifi的线程
 

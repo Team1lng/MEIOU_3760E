@@ -5417,13 +5417,18 @@ static int ak_mac_close(struct net_device *netdev)
 
     if (priv->mac_id == 0)
     {
-        /* free the unplug check */
-        del_timer(&eth0_timer_cable_unplug);
+        /* free the unplug check.
+         * del_timer_sync, not del_timer: the callback re-arms itself, so a
+         * plain del_timer can race with a softirq that is already inside
+         * ak_eth0_timer_cable_unplug_proc() and get re-queued right after
+         * the deletion. _sync also waits for a running callback so it cannot
+         * touch the netdev any more. */
+        del_timer_sync(&eth0_timer_cable_unplug);
     }
     else if (priv->mac_id == 1)
     {
         /* free the unplug check */
-        del_timer(&eth1_timer_cable_unplug);
+        del_timer_sync(&eth1_timer_cable_unplug);
     }
 
     /* disable the reception & transmission */
@@ -6287,6 +6292,24 @@ static int ak_mac_remove(struct platform_device *pdev)
 
     printk(KERN_ERR
            "released and free mac device ok\n");
+
+    /* Kill the cable-unplug timers before anything is torn down.
+     *
+     * Both timer_list objects live in this module's .bss and the callbacks
+     * re-arm themselves on every run. If the interface was not taken through
+     * ndo_stop (ak_mac_close) before rmmod - for example when the "ip link
+     * set down" in front of it failed - the timer stays queued in the per-CPU
+     * wheel. Unloading the module then unmaps the .bss page, and the next
+     * timer softirq walks the wheel and dereferences the stale pointer:
+     *
+     *   Unable to handle kernel paging request at virtual address bf071854
+     *   PC is at get_next_timer_interrupt+0x58/0x270
+     *   [last unloaded: ak_eth]
+     *
+     * which ends in "Attempted to kill the idle task". Removing the timers
+     * here (not just in close) makes rmmod safe on its own. */
+    del_timer_sync(&eth0_timer_cable_unplug);
+    del_timer_sync(&eth1_timer_cable_unplug);
 
     /* unregister net device */
     unregister_netdev(netdev);

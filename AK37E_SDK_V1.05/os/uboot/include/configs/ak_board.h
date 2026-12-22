@@ -4,7 +4,7 @@
 #define CONFIG_MIPI_CORE_BOARD
 #define CONFIG_MIPI_CORE_BOARD
 
-#define CONFIG_DRAM_128M
+#define CONFIG_DRAM_64M
 
 /*for spi bus width 4 wires */ 
 #define CONFIG_SPI_FLASH_BUSWIDTH_4X

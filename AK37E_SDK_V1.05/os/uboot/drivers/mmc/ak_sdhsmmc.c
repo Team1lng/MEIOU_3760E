@@ -69,6 +69,9 @@ struct ak_sdhsmmc_data
 };
 
 int g_power_on_pin = 0;
+/* SD 卡电源有效电平：1=高有效（默认），0=低有效（dts 里有 power-inverted 时） */
+int g_power_on_level = 0;
+/* 初始化阶段响应寄存器打印计数，避免 1000 次 ACMD41 刷屏 */
 
 enum ak_mmc_cd_mode g_mmc_plug_mod;
 unsigned int g_mmc_plug_gpio_index = 0;
@@ -318,6 +321,19 @@ static int ak_mmc_sd_sharepin_cfg(int mmcdev_index)
 	{ // cdh:sdio
 	  // printf("sd2 share pin!\n");
 	  // printf("g_power_on_pin:%d!\n", g_power_on_pin);
+
+	  /* TF 卡上电。这张 SDHC 卡上电后要几秒才响应命令，所以这里只做一个
+	   * 最短的干净上电（断电 200ms 再上电），后面由 mmc_send_if_cond()
+	   * 每 100ms 轮询一次 CMD8，卡一醒就继续，不再靠反复 power-cycle 干等。
+	   */
+	  if (g_power_on_pin >= 0)
+	  {
+		gpio_set_pin_as_gpio(g_power_on_pin);
+		gpio_direction_output(g_power_on_pin, 0);   /* 断电 */
+		mdelay(200);
+		gpio_direction_output(g_power_on_pin, 1);   /* 上电 */
+	  }
+
 #if 0
 		value = REG32(SHARE_PIN_CFG6_REG);
 		value &= ~(0x3F80);  
@@ -328,9 +344,12 @@ static int ak_mmc_sd_sharepin_cfg(int mmcdev_index)
 		 * share pin module include attribute pu or pd
 		 */
 #if 1
+		/* SHARE_PIN_CFG1：每 3 bit 控制一根引脚的复用功能，0x2 = 切到 SD2。
+		 * 与 V1.10（u-boot V3.1.34）保持一致：四组都配（bit18 对应 SD1_D1）。
+		 */
 		mci_sel = REG32(SHARE_PIN_CFG1_REG);
-		mci_sel &= ~((0x7 << 21) | (0x7 << 24) | (0x7 << 27));
-		mci_sel |= ((0x2 << 21) | (0x2 << 24) | (0x2 << 27));
+		mci_sel &= ~((0x7 << 18) | (0x7 << 21) | (0x7 << 24) | (0x7 << 27));
+		mci_sel |= ((0x2 << 18) | (0x2 << 21) | (0x2 << 24) | (0x2 << 27));
 		REG32(SHARE_PIN_CFG1_REG) = mci_sel;
 
 		mci_sel = REG32(SHARE_PIN_CFG2_REG);
@@ -360,6 +379,14 @@ static int ak_mmc_sd_sharepin_cfg(int mmcdev_index)
 #endif
 		/*
 		 * sd2 use GPIO77 as sd_det, use GPIO81 as gpio control sd2 power
+		 *
+		 * 这里必须把 SD2 六根信号（CLK/CMD/DAT0~DAT3）的 pad 输入使能打开，
+		 * 否则控制器收不到 CMD 线上卡的响应，第一条有响应的命令 CMD8 就报
+		 *     send cmd 8 error, status = 2004   (bit2 = CMD_TIME_OUT)
+		 *     block rw command 8 is failed!
+		 *     MMC: ak mmc mmc_send_if_cond Err!
+		 *     ** Bad device mmc 0 **
+		 * 之前一度按"V1.10 删掉了这段"把它去掉，结果就是上面这个现象，已恢复。
 		 */
 		value = REG32(PAD_IE_CFG0_REG);
 		value |= (0x3f << 16);
@@ -440,10 +467,17 @@ static int ak_mmc_sd_sharepin_cfg(int mmcdev_index)
 		return -1;
 	}
 
-	gpio_set_pin_as_gpio(g_power_on_pin);
-	gpio_direction_output(g_power_on_pin, 1);
-	mdelay(100);
-	gpio_set_pin_level(g_power_on_pin, 1);
+	/* SD 卡上电：mmcdev_index==1（TF 卡）已在函数开头做了内核式长周期 power-cycle，
+	 * 这里只对其它 dev index 做简单的上电处理，避免二次断电。
+	 */
+	if (g_power_on_pin >= 0 && mmcdev_index != 1)
+	{
+		gpio_set_pin_as_gpio(g_power_on_pin);
+		gpio_direction_output(g_power_on_pin, !g_power_on_level);
+		mdelay(100);
+		gpio_direction_output(g_power_on_pin, g_power_on_level);
+	}
+
 
 	return 0;
 }
@@ -457,7 +491,7 @@ static int ak_mmc_sd_sharepin_cfg(int mmcdev_index)
 
 	if (mmcdev_index == 2)
 	{
-		//<XGPIO_091 XGPIO_092 XGPIO_093 XGPIO_094 XGPIO_095 XGPIO_096> �޷����������������� XGPIO_094 Ϊ����֮�⣬ ����Ϊ����
+		//<XGPIO_091 XGPIO_092 XGPIO_093 XGPIO_094 XGPIO_095 XGPIO_096> �޷����������������� XGPIO_094 Ϊ����֮�⣬ ����Ϊ����
 
 		// pupd disable
 		value = REG32(PU_PD_ENABLE_CFG2_REG);
@@ -468,7 +502,7 @@ static int ak_mmc_sd_sharepin_cfg(int mmcdev_index)
 		value &= ~(0x1 << 26);
 		REG32(PU_PD_ENABLE_CFG2_REG) = value;
 
-		// direct input ���뷽��
+		// direct input ���뷽��
 		//<XGPIO_091 XGPIO_092 XGPIO_093 XGPIO_094 XGPIO_095 XGPIO_096>;
 		gpio_set_pin_as_gpio(91);
 		gpio_set_pin_as_gpio(92);
@@ -502,7 +536,7 @@ static int ak_mmc_sd_sharepin_cfg(int mmcdev_index)
 	}
 	else if (mmcdev_index == 1)
 	{ // cdh:sdio
-		printf("sd2 share pin!\n");
+	  printf("sd2 share pin!\n");
 #if 0
 		value = REG32(SHARE_PIN_CFG6_REG);
 		value &= ~(0x3F80);  
@@ -802,53 +836,38 @@ static void ak_set_clock(struct mmc *mmc, unsigned int clk, unsigned int asic, b
 static bool send_cmd(struct mmc *mmc, unsigned char cmd_index, unsigned char resp, unsigned int arg)
 {
 	unsigned int cmd_value = 0;
-	unsigned int status;
+	unsigned int status, completed;
+	unsigned long started;
 	struct ak_sdhsmmc_data *priv_data = (struct ak_sdhsmmc_data *)mmc->priv;
 
-	if (cmd_index == SD_CMD(1) || cmd_index == SD_CMD(41) || cmd_index == SD_CMD(5))
-	{
-		cmd_value = CPSM_ENABLE | (resp << WAIT_REP_OFFSET) | (cmd_index << CMD_INDEX_OFFSET) | RSP_CRC_NO_CHK;
-	}
-	else
-	{
-		cmd_value = CPSM_ENABLE | (resp << WAIT_REP_OFFSET) | (cmd_index << CMD_INDEX_OFFSET);
-	}
+	/* 与内核 ak_mci 对齐：所有命令都置 RSP_CRC_NO_CHK（CPSM 不校验响应 CRC）。
+	 * 内核 akmci_start_command 里无条件 ccon |= MCI_CPSM_RSPCRC_NOCHK。
+	 */
+	cmd_value = CPSM_ENABLE | RSP_CRC_NO_CHK | (resp << WAIT_REP_OFFSET) | (cmd_index << CMD_INDEX_OFFSET);
 
 	REG32((T_U32)priv_data->base_addr + s_SdRegArgument) = arg;
 	REG32((T_U32)priv_data->base_addr + s_SdRegCmd) = cmd_value;
 
-	if (SD_NO_RESPONSE == resp)
-	{
-		while (1)
-		{
-			status = REG32((T_U32)priv_data->base_addr + s_SdRegStatus);
-			if (status & CMD_SENT)
-			{
-				return AK_TRUE;
-			}
-		}
-	}
-	else if ((SD_SHORT_RESPONSE == resp) || (SD_LONG_RESPONSE == resp))
-	{
-		while (1)
-		{
-			status = REG32((T_U32)priv_data->base_addr + s_SdRegStatus);
-			if ((status & CMD_TIME_OUT) || (status & CMD_CRC_FAIL))
-			{
-				printf("send cmd %d error, status = %x\n", cmd_index, status);
-				return AK_FALSE;
-			}
-			else if (status & CMD_RESP_END)
-			{
-				return AK_TRUE;
-			}
-		}
-	}
+	if (resp == SD_NO_RESPONSE)
+		completed = CMD_SENT;
+	else if (resp == SD_SHORT_RESPONSE || resp == SD_LONG_RESPONSE)
+		completed = CMD_RESP_END;
 	else
-	{
-		printf("error requeset!\n");
 		return AK_FALSE;
-	}
+
+	started = get_timer(0);
+	do {
+		status = REG32((T_U32)priv_data->base_addr + s_SdRegStatus);
+		if (resp != SD_NO_RESPONSE && (status & (CMD_TIME_OUT | CMD_CRC_FAIL))) {
+			printf("send cmd %d error, status = %x\n", cmd_index, status);
+			return AK_FALSE;
+		}
+		if (status & completed)
+			return AK_TRUE;
+	} while (get_timer(started) < MAX_RETRY_MS);
+
+	printf("send cmd %d timed out\n", cmd_index);
+	return AK_FALSE;
 }
 
 /**
@@ -979,54 +998,41 @@ static bool sd_tx_data_cpu(struct mmc *mmc, unsigned char buf[], unsigned int le
  */
 static bool sd_rx_data_cpu(struct mmc *mmc, unsigned char buf[], unsigned int len)
 {
-	unsigned int status;
-	unsigned int buf_tmp;
-	unsigned int i;
-	unsigned int offset, size;
 	struct ak_sdhsmmc_data *priv_data = (struct ak_sdhsmmc_data *)mmc->priv;
+	unsigned int remaining = len;
+	unsigned long idle_since = 0;
+	bool waiting = false;
 
-	offset = 0;
-	size = len;
+	for (;;) {
+		unsigned int status = REG32((T_U32)priv_data->base_addr + s_SdRegStatus);
 
-	while (1)
-	{
-		status = REG32((T_U32)priv_data->base_addr + s_SdRegStatus);
-		if ((status & DATA_BUF_FULL))
-		{
-			buf_tmp = REG32((T_U32)priv_data->base_addr + s_SdRegCpuMode);
-			for (i = 0; i < 4; i++)
-			{
-				buf[offset + i] = (T_U8)((buf_tmp >> (i * 8)) & 0xff);
-			}
-
-			offset += 4;
-			size -= 4;
-		}
-
-		if ((size > 0) && (size < 4) && (status & DATA_END))
-		{
-			buf_tmp = REG32((T_U32)priv_data->base_addr + s_SdRegCpuMode);
-			for (i = 0; i < size; i++)
-			{
-				buf[offset + i] = (T_U8)((buf_tmp >> (i * 8)) & 0xff);
-			}
-
-			size = 0;
-		}
-
-		if ((status & DATA_TIME_OUT) || (status & DATA_CRC_FAIL))
-		{
+		if (status & (DATA_TIME_OUT | DATA_CRC_FAIL)) {
 			printf("crc error or timeout, status is %x\n", status);
 			return AK_FALSE;
 		}
+		if (remaining && ((status & DATA_BUF_FULL) ||
+				  (remaining < 4 && (status & DATA_END)))) {
+			unsigned int word = REG32((T_U32)priv_data->base_addr + s_SdRegCpuMode);
+			unsigned int count = remaining < 4 ? remaining : 4;
+			unsigned int i;
 
+			for (i = 0; i < count; ++i)
+				*buf++ = (T_U8)(word >> (8 * i));
+			remaining -= count;
+			waiting = false;
+			if (remaining)
+				continue; /* drain any buffered final words before declaring a short read */
+		}
 		if (!(status & RX_ACTIVE))
-		{
-			break;
+			return !remaining;
+		/* The controller timeout may never assert when the clock stops. */
+		if (!waiting) {
+			idle_since = get_timer(0);
+			waiting = true;
+		} else if (get_timer(idle_since) >= MAX_RETRY_MS) {
+			return AK_FALSE;
 		}
 	}
-
-	return AK_TRUE;
 }
 
 /**
@@ -1162,8 +1168,12 @@ static int ak_mmc_send_cmd(struct mmc *mmc, struct mmc_cmd *cmd,
 	if (cmd->cmdidx == SD_CMD_APP_SEND_SCR)
 		udelay(50000);
 
-	/* according cmd resp_type to set respone argument */
-	if (cmd->resp_type == MMC_RSP_NONE)
+	/* 按 resp_type 选择响应模式。
+	 * 注意：本 SDK 已把 MMC_RSP_R3 改成 (PRESENT|CRC|OPCODE)，所以 ACMD41 目前
+	 * 也能走到 SD_SHORT_RESPONSE。这里改成用 MMC_RSP_PRESENT 判断，是避免以后
+	 * 谁按上游定义把 R3 改回只有 PRESENT 时，ACMD41 被当成"无响应"发出去。
+	 */
+	if (!(cmd->resp_type & MMC_RSP_PRESENT))
 	{
 		flags = SD_NO_RESPONSE;
 	}
@@ -1171,13 +1181,9 @@ static int ak_mmc_send_cmd(struct mmc *mmc, struct mmc_cmd *cmd,
 	{
 		flags = SD_LONG_RESPONSE;
 	}
-	else if ((cmd->resp_type & MMC_RSP_OPCODE))
-	{
-		flags = SD_SHORT_RESPONSE;
-	}
 	else
 	{
-		flags = SD_NO_RESPONSE;
+		flags = SD_SHORT_RESPONSE;
 	}
 
 	/* first check sd controller bus busy state */
@@ -1220,7 +1226,7 @@ static int ak_mmc_send_cmd(struct mmc *mmc, struct mmc_cmd *cmd,
 		}
 	}
 
-	/* data�������ݣ�data->flags���ƶ�д����*/
+	/* data�������ݣ�data->flags���ƶ�д����*/
 	if (data && (data->flags & MMC_DATA_READ))
 	{
 		ret = ak_mmc_read_data(mmc, data, data->dest, data->blocksize * data->blocks);
@@ -1252,7 +1258,7 @@ static void ak_mmc_set_ios(struct mmc *mmc)
 
 	if (mmc->iosset_flag == 0x1)
 	{
-		/* SD_POWER_SAVE_ENABLE */
+		/* SD_POWER_SAVE_ENABLE（与 V1.10 一致） */
 		ak_set_clock(mmc, mmc->clock, get_asic_freq(), SD_POWER_SAVE_ENABLE);
 	}
 	else if (mmc->iosset_flag == 0x2)
@@ -1464,6 +1470,14 @@ bool sd_init_info(int idex, struct mmc_cd_info *mmc_cd)
 		}
 
 		g_power_on_pin = array[1];
+
+		/* sd 电源有效电平：有 power-inverted 属性则为低有效，否则高有效。
+		 * 与内核 ak_mci 的判断保持一致（power_invert ^ CARD_POWER_ENABLE）。
+		 */
+		if (fdtdec_get_bool((const void *)s_fdt_dtb, node, "power-inverted"))
+			g_power_on_level = 0;
+		else
+			g_power_on_level = 1;
 	}
 	else
 		g_power_on_pin = -1;

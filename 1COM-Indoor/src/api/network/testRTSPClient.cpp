@@ -23,6 +23,9 @@ along with this library; if not, write to the Free Software Foundation, Inc.,
 
 #include "liveMedia.hh"
 #include "BasicUsageEnvironment.hh"
+#include "rtsp_receive_buffer.h"
+#include <limits>
+#include <new>
 #include "string"
 #include "iostream"
 
@@ -124,7 +127,7 @@ static void *live555MediaClient_main(void *arg)
 {
     printf("live555MediaClient_main =========================================>>>> \n\r");
     rtsp_stream_high = rtsp_stream_width = 0;
-    rtsp_stream_thread_flag = true;
+    __atomic_store_n(&rtsp_stream_thread_flag, true, __ATOMIC_RELEASE);
     // Begin by setting up our usage environment:
     TaskScheduler *scheduler = BasicTaskScheduler::createNew();
     UsageEnvironment *env = BasicUsageEnvironment::createNew(*scheduler);
@@ -140,8 +143,10 @@ static void *live555MediaClient_main(void *arg)
 
         shutdownStream(OurRtspClient);
     }
+#ifndef _20240417
     rtsp_stream_thread_id = 0;
-    rtsp_stream_thread_flag = false;
+#endif
+    __atomic_store_n(&rtsp_stream_thread_flag, false, __ATOMIC_RELEASE);
     ak_thread_exit();
     return NULL;
 }
@@ -153,13 +158,15 @@ void live555SendSPSandPPS(void)
 
 extern "C" bool rtsp_stream_open(char *url)
 {
+    if (!url || !*url || strlen(url) >= sizeof(rtsp_url_addres))
+        return false;
     int count = 200;
     while (count-- && monitor_enter_way_get() == MONITOR_ENTER_TUYA)
     {
         usleep(1000 * 10);
     }
 
-    if (rtsp_stream_thread_flag)
+    if (__atomic_load_n(&rtsp_stream_thread_flag, __ATOMIC_ACQUIRE))
     {
         printf("stream is open \n\r");
         return false;
@@ -183,11 +190,26 @@ extern "C" bool rtsp_stream_open(char *url)
 #endif
 #endif
 
+#ifdef _20240417
+    /* Lifetime is false here: reap a completed worker before replacing its ID. */
+    if (rtsp_stream_thread_id) {
+        if (ak_thread_join(rtsp_stream_thread_id) != 0)
+            return false;
+        rtsp_stream_thread_id = 0;
+    }
+#endif
     memset(rtsp_url_addres, 0, sizeof(rtsp_url_addres));
     strcpy(rtsp_url_addres, url);
 
     rtsp_stream_run_flag = 0;
-    ak_thread_create(&rtsp_stream_thread_id, live555MediaClient_main, NULL, ANYKA_THREAD_NORMAL_STACK_SIZE, -1);
+    __atomic_store_n(&rtsp_stream_thread_flag, true, __ATOMIC_RELEASE);
+    if (ak_thread_create(&rtsp_stream_thread_id, live555MediaClient_main, NULL, ANYKA_THREAD_NORMAL_STACK_SIZE, -1) != 0)
+    {
+        rtsp_stream_run_flag = 1;
+        __atomic_store_n(&rtsp_stream_thread_flag, false, __ATOMIC_RELEASE);
+        rtsp_stream_thread_id = 0;
+        return false;
+    }
 #ifndef _20240417
     ak_thread_detach(rtsp_stream_thread_id);
 #endif
@@ -197,7 +219,11 @@ extern "C" bool rtsp_stream_open(char *url)
 extern "C" bool rtsp_stream_close(void)
 {
 
-    if (rtsp_stream_thread_flag == 0)
+    if (!__atomic_load_n(&rtsp_stream_thread_flag, __ATOMIC_ACQUIRE)
+#ifdef _20240417
+        && rtsp_stream_thread_id == 0
+#endif
+    )
     {
         printf("stream is close \n\r");
         return false;
@@ -205,7 +231,8 @@ extern "C" bool rtsp_stream_close(void)
 
     rtsp_stream_run_flag = 1;
 #ifdef _20240417
-    ak_thread_join(rtsp_stream_thread_id);
+    if (ak_thread_join(rtsp_stream_thread_id) != 0)
+        return false;
     rtsp_stream_thread_id = 0;
 #endif
     // tuya_ipc_ss_stop_event();
@@ -216,6 +243,15 @@ extern "C" bool rtsp_stream_close(void)
     printf("%s=========================>>>\n", __func__);
     return true;
 }
+extern "C" bool rtsp_stream_worker_running(void)
+{
+    return __atomic_load_n(&rtsp_stream_thread_flag, __ATOMIC_ACQUIRE)
+#ifdef _20240417
+        || rtsp_stream_thread_id != 0
+#endif
+        ;
+}
+
 extern "C" bool is_rtsp_stream_run(void)
 {
 
@@ -289,9 +325,10 @@ private:
     virtual Boolean continuePlaying();
 
 private:
-    u_int8_t *fReceiveBuffer;
+    RtspReceiveBuffer fReceiveBuffer;
     MediaSubsession &fSubsession;
     char *fStreamId;
+    unsigned fReceiveDropCount;
 };
 
 #define RTSP_CLIENT_VERBOSITY_LEVEL 1 // by default, print verbose output from each "RTSPClient"
@@ -679,26 +716,35 @@ StreamClientState::~StreamClientState()
 
 // Implementation of "DummySink":
 
-// Even though we're not going to be doing anything with the incoming data, we still need to receive it.
-// Define the size of the buffer that we'll use:
-#define DUMMY_SINK_RECEIVE_BUFFER_SIZE 5 * 1024 * 1024 // 5*1024*1024
-
 DummySink *DummySink::createNew(UsageEnvironment &env, MediaSubsession &subsession, char const *streamId)
 {
-    return new DummySink(env, subsession, streamId);
+    DummySink *sink = new (std::nothrow) DummySink(env, subsession, streamId);
+    if (sink == NULL)
+    {
+        env.setResultMsg("Failed to allocate RTSP sink");
+        return NULL;
+    }
+    if (sink->fReceiveBuffer.data() == NULL)
+    {
+        env.setResultMsg("Failed to allocate RTSP receive buffer");
+        delete sink;
+        return NULL;
+    }
+    return sink;
 }
 
 DummySink::DummySink(UsageEnvironment &env, MediaSubsession &subsession, char const *streamId)
     : MediaSink(env),
-      fSubsession(subsession)
+      fReceiveBuffer(strcmp(subsession.mediumName(), "audio") == 0,
+                     strcmp(subsession.codecName(), "H264") == 0),
+      fSubsession(subsession),
+      fStreamId(strDup(streamId)),
+      fReceiveDropCount(0)
 {
-    fStreamId = strDup(streamId);
-    fReceiveBuffer = new u_int8_t[DUMMY_SINK_RECEIVE_BUFFER_SIZE];
 }
 
 DummySink::~DummySink()
 {
-    delete[] fReceiveBuffer;
     delete[] fStreamId;
 }
 
@@ -715,6 +761,8 @@ void DummySink::afterGettingFrame(void *clientData, unsigned frameSize, unsigned
 #include "video_decode.h"
 static void live555_rtsp_stream_insert(unsigned char *data, int len)
 {
+    if (data == NULL || len <= 0 || len > std::numeric_limits<int>::max() - 4)
+        return;
     // if((u > 48 ))
     // {
     //     return;
@@ -725,6 +773,15 @@ static void live555_rtsp_stream_insert(unsigned char *data, int len)
     node.is_video = true;
 
     node.data = (unsigned char *)ak_mem_alloc(MODULE_ID_VDEC, node.len);
+    static bool reportedAllocationFailure = false;
+    if (node.data == NULL)
+    {
+        if (!reportedAllocationFailure)
+            printf("RTSP: cannot allocate frame for forwarding (%d bytes)\n", node.len);
+        reportedAllocationFailure = true;
+        return;
+    }
+    reportedAllocationFailure = false;
     memcpy(node.data, head, sizeof(head));
     memcpy(&node.data[4], data, len);
 
@@ -766,6 +823,36 @@ static void live555_rtsp_stream_insert(unsigned char *data, int len)
 void DummySink::afterGettingFrame(unsigned frameSize, unsigned numTruncatedBytes,
                                   struct timeval presentationTime, unsigned /*durationInMicroseconds*/)
 {
+    const std::size_t previousCapacity = fReceiveBuffer.capacity();
+    const bool endOfPicture = fSubsession.rtpSource() == NULL ||
+                             fSubsession.rtpSource()->curPacketMarkerBit();
+    const RtspReceiveBuffer::FrameResult result =
+        fReceiveBuffer.receive(frameSize, numTruncatedBytes, presentationTime, endOfPicture);
+    if (result != RtspReceiveBuffer::Accept)
+    {
+        if (numTruncatedBytes != 0 || result == RtspReceiveBuffer::DropInvalidSize)
+        {
+            ++fReceiveDropCount;
+            // Log growth and the first loss, then throttle persistent oversize streams.
+            if (previousCapacity != fReceiveBuffer.capacity() ||
+                fReceiveDropCount == 1 || fReceiveDropCount % 300 == 0)
+            {
+                envir() << "RTSP " << fSubsession.mediumName() << "/" << fSubsession.codecName()
+                        << ": dropped frame (received " << frameSize
+                        << ", truncated " << numTruncatedBytes
+                        << "); receive capacity " << (unsigned)previousCapacity
+                        << " -> " << (unsigned)fReceiveBuffer.capacity();
+                if (result == RtspReceiveBuffer::DropLimitExceeded)
+                    envir() << " (exceeds 5 MiB limit)";
+                else if (result == RtspReceiveBuffer::DropAllocationFailure)
+                    envir() << " (growth allocation failed)";
+                envir() << "\n";
+            }
+        }
+        continuePlaying();
+        return;
+    }
+
     // We've just received a frame of data.  (Optionally) print out information about it:
 #ifdef DEBUG_PRINT_EACH_RECEIVED_FRAME
     if (fStreamId != NULL)
@@ -815,7 +902,7 @@ void DummySink::afterGettingFrame(unsigned frameSize, unsigned numTruncatedBytes
             delete[] pSPropRecord;
             is_parse_sps_pps = true;
         }
-        live555_rtsp_stream_insert(fReceiveBuffer, frameSize);
+        live555_rtsp_stream_insert(fReceiveBuffer.data(), frameSize);
         // printf("========================> recev:%d \n",frameSize);
         // video_package_api.send_write(fReceiveBuffer,frameSize);
         // video_decode_api.write(fReceiveBuffer,frameSize);
@@ -856,12 +943,13 @@ void DummySink::afterGettingFrame(unsigned frameSize, unsigned numTruncatedBytes
 
 Boolean DummySink::continuePlaying()
 {
-    if (fSource == NULL)
+    if (fSource == NULL || fReceiveBuffer.data() == NULL)
         return False; // sanity check (should not happen)
 
     // Request the next frame of data from our input source.  "afterGettingFrame()" will get called later, when it arrives:
-    fSource->getNextFrame(fReceiveBuffer, DUMMY_SINK_RECEIVE_BUFFER_SIZE,
+    fSource->getNextFrame(fReceiveBuffer.data(), (unsigned)fReceiveBuffer.capacity(),
                           afterGettingFrame, this,
                           onSourceClosure, this);
     return True;
 }
+

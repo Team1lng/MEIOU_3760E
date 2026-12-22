@@ -31,9 +31,18 @@ typedef struct
 
 bool ring_buffer_init(ring_buffer *ring, int size, ak_mutex_t *mutex);
 
+/* The optional owner-supplied generation advances under the queue mutex on
+ * reset. A reader can snapshot it with the bytes returned from the ring. */
+bool ring_buffer_reset(ring_buffer *ring, unsigned int *generation);
+
 bool ring_buffer_write(ring_buffer *ring, char *data, int size);
 
+void ring_buffer_wake(ring_buffer *ring);
+
 int ring_buffer_read(ring_buffer *ring, char *data, int size);
+
+int ring_buffer_read_generation(ring_buffer *ring, char *data, int size,
+		const unsigned int *generation, unsigned int *read_generation);
 
 bool ring_buffer_release(ring_buffer *ring);
 

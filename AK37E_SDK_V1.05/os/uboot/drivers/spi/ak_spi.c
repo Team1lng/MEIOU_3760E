@@ -153,15 +153,13 @@ static void ak_spi_chipsel(struct ak_spi_slave *spi, int value)
  */
 static inline int wait_for_spi_cnt_to_zero(struct ak_spi_slave *spi, u32 timeout)
 {
-	do {			 
-		if (readl(spi->regs + AK_SPICNT) == 0) {
-			break;
-		}
-		
+	while (readl(spi->regs + AK_SPICNT) != 0) {
+		if (!timeout)
+			return -EBUSY;
+		--timeout;
 		udelay(1);
-	}while(timeout--);
-	
-	return (timeout > 0) ? 0 : -EBUSY;
+	}
+	return 0;
 }
 
 #ifdef CONFIG_H3_B_CODE
@@ -726,7 +724,7 @@ static int spi_pio_write(struct ak_spi_slave *spi, unsigned char *buf, int count
 		}else {
 			if (to++ > 10*1000000) {
 				printf("master write data timeout.\n");	
-				return spi->count;
+				return -ETIMEDOUT;
 			}
 		}
 	}
@@ -740,12 +738,13 @@ static int spi_pio_write(struct ak_spi_slave *spi, unsigned char *buf, int count
 		
 		if (to++ > 10 * 1000000) {
 			printf("wait for write data finish timeout..\n");	
-			return spi->count;
+			return -ETIMEDOUT;
 		}
 	}
 
 	if (spi_remain_datalen(spi) > 0) {
 		printf("write wasn't finished.\n");
+		return -EIO;
 	}
 	
 	return spi->count;
@@ -799,7 +798,7 @@ static int spi_pio_read(struct ak_spi_slave *spi, unsigned char *buf, int count)
 			else {
 				if (to++ > 10 * 1000000) {
 					debug("master read timeout.\n");
-					return spi->count;
+					return -ETIMEDOUT;
 				}
 			}
 		}	
@@ -807,6 +806,7 @@ static int spi_pio_read(struct ak_spi_slave *spi, unsigned char *buf, int count)
 	
 	if (spi_remain_datalen(spi) > 0) {
 		printf("read wasn't finished.\n");
+		return -EIO;
 	}
 	
 	return spi->count;	
@@ -815,7 +815,7 @@ static int spi_pio_read(struct ak_spi_slave *spi, unsigned char *buf, int count)
 
 int ak_spi_read_cpu(struct spi_slave *slave, unsigned int len, u8 *rxp, unsigned long flags)
 {
-	int retlen;
+	int retlen = 0;
 	u32 count = len;
 	struct ak_spi_slave *spi = to_ak_spi(slave);
 
@@ -837,18 +837,15 @@ int ak_spi_read_cpu(struct spi_slave *slave, unsigned int len, u8 *rxp, unsigned
 		count -= retlen;
 
 	}
-	ak_spi_stop_txrx(spi, SPI_DIR_RX);
-
-	//debug("finish the spi pio read.\n");
-
 txrx_ret:
-	return (retlen<0) ? retlen : len;
+	ak_spi_stop_txrx(spi, SPI_DIR_RX);
+	return retlen < 0 ? retlen : (int)len;
 }
 
 int ak_spi_write_cpu(struct spi_slave *slave, unsigned int len, const u8 *txp, unsigned long flags)
 {
 
-	int retlen;
+	int retlen = 0;
 	u32 count = len;
 	struct ak_spi_slave *spi = to_ak_spi(slave);
 
@@ -870,11 +867,9 @@ int ak_spi_write_cpu(struct spi_slave *slave, unsigned int len, const u8 *txp, u
 		spi->tx += retlen;
 		count -= retlen;
 	}
-	//debug("finish the spi pio write.\n");
-
-	ak_spi_stop_txrx(spi, SPI_DIR_TX);
 txrx_ret:
-	return (retlen<0) ? retlen : len;
+	ak_spi_stop_txrx(spi, SPI_DIR_TX);
+	return retlen < 0 ? retlen : (int)len;
 }
 
 
@@ -1092,7 +1087,7 @@ int ak_spi_write(struct spi_slave *slave, unsigned int len, const u8 *txp,
 		    unsigned long flags)
 {
 	int ret = 0;
-	u32 retlen = 0;
+	int retlen;
 	u32 l;
 	u32 count = 0;
 	struct ak_spi_slave *spi = to_ak_spi(slave);
@@ -1104,7 +1099,8 @@ int ak_spi_write(struct spi_slave *slave, unsigned int len, const u8 *txp,
 	spi->l2buf_tid = l2_alloc(SPI_L2_TXADDR(slave));
 	if (unlikely(BUF_NULL == spi->l2buf_tid)) {
 		printf("%s: l2_alloc failed!\n", __func__);
-		return -EBUSY;
+		ret = -EBUSY;
+		goto txrx_ret;
 	}
 	l2_clr_status(spi->l2buf_tid);
 
@@ -1112,29 +1108,27 @@ int ak_spi_write(struct spi_slave *slave, unsigned int len, const u8 *txp,
 		l = (len > MAX_XFER_LEN) ? MAX_XFER_LEN : len;
 
 		retlen = ak_spi_write_internal(spi, txp + count, l);
-		if(unlikely(retlen < 0)) {
-			printf("spi master read data error!\n");	
-			ret = -EBUSY;
+		if (retlen != (int)l) {
+			ret = retlen < 0 ? retlen : -EIO;
 			goto txrx_ret;
 		}
 		count += retlen;
 		len -= retlen;
 	}
 
-	ak_spi_stop_txrx(spi, SPI_DIR_TX);
-	debug("finish the spi dma transfer.\n");
 txrx_ret:
+	ak_spi_stop_txrx(spi, SPI_DIR_TX);
 	if(spi->l2buf_tid != BUF_NULL)
 		l2_free(SPI_L2_TXADDR(slave));
 
-	return ret ? ret : count;
+	return ret ? ret : (int)count;
 }
 
 int ak_spi_read(struct spi_slave *slave, unsigned int len, u8 *rxp,
 		   unsigned long flags)
 {
 	int ret = 0;
-	u32 retlen;
+	int retlen;
 	u32 l;
 	u32 count = 0;
 	struct ak_spi_slave *spi = to_ak_spi(slave);
@@ -1146,7 +1140,8 @@ int ak_spi_read(struct spi_slave *slave, unsigned int len, u8 *rxp,
 	spi->l2buf_rid = l2_alloc(SPI_L2_RXADDR(slave));
 	if (unlikely(BUF_NULL == spi->l2buf_rid))
 	{
-		return -EBUSY;
+		ret = -EBUSY;
+		goto txrx_ret;
 	}
 	l2_clr_status(spi->l2buf_rid);
 
@@ -1154,22 +1149,20 @@ int ak_spi_read(struct spi_slave *slave, unsigned int len, u8 *rxp,
 		l = (len > MAX_XFER_LEN) ? MAX_XFER_LEN : len;
 
 		retlen = ak_spi_read_internal(spi, rxp + count, l);
-		if(unlikely(retlen < 0)) {
-			printf("spi master read data error!\n");
-			ret = -EBUSY;
+		if (retlen != (int)l) {
+			ret = retlen < 0 ? retlen : -EIO;
 			goto txrx_ret;
 		}
 		count += retlen;
 		len -= retlen;
 	}		
 
-	ak_spi_stop_txrx(spi, SPI_DIR_RX);
-	debug("finish the spi dma transfer.\n");
 txrx_ret:
+	ak_spi_stop_txrx(spi, SPI_DIR_RX);
 	if(spi->l2buf_rid != BUF_NULL)
 		l2_free(SPI_L2_RXADDR(slave));
 
-	return ret ? ret : count;
+	return ret ? ret : (int)count;
 }
 #else
 #error "please define spi xfer mode!"
@@ -1251,7 +1244,7 @@ int spi_xfer(struct spi_slave *slave, unsigned int bitlen,
 			ret = ak_spi_read(slave, len, rxp, flags);
 	}
 
-	if (flags & SPI_XFER_END) {
+	if ((flags & SPI_XFER_END) || ret < 0) {
 		spi_cs_deactivate(slave);
 		//debug("cdh:spi_cs_deactivate\n");
 	}

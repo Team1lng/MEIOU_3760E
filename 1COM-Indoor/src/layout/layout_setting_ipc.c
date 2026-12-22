@@ -67,7 +67,7 @@ static void manually_link_load_task(struct _lv_task_t *task_t)
 {
 	bool arg = (bool)task_t->user_data;
 	Debug("manually_link retun %s\n", arg ? "true" : "flase");
-	if (arg == false)
+	if (!arg || !get_video_decode_state())
 	{
 		ipc_msg_windows_start(text_str(STR_LINK_DEVICE_FAILED));
 		onvif_video_mode_close();
@@ -176,21 +176,26 @@ void ipcamera_page_switch(int page)
 	}
 }
 
-static void onvif_video_mode_open(char *url, bool fb_video_enable)
+static bool onvif_video_mode_open(char *url, bool fb_video_enable)
 {
-	if (url == NULL)
-	{
-		return;
-	}
-	Debug("==============monitor_video_mode_open url:%s====>>>>\n\n\n", url);
-	fb_video_mode_enable(fb_video_enable); // 打开
 	extern bool rtsp_stream_open(char *url);
-
-	// extern void video_raw_clear(void);
-	// video_raw_clear();
-	video_decode_queue_reset();
-	video_decode_open(0, DECODE_WIDTH, DECODE_HIGHT); // 640, 360);
-	rtsp_stream_open(url);
+	bool reused = get_video_decode_state();
+	if (!url || !*url)
+		return false;
+	if (reused)
+		video_decode_queue_reset();
+	else if (!video_decode_open(0, DECODE_WIDTH, DECODE_HIGHT)) {
+		fb_video_mode_enable(false);
+		return false;
+	}
+	if (!rtsp_stream_open(url)) {
+		if (!reused)
+			video_decode_close();
+		fb_video_mode_enable(false);
+		return false;
+	}
+	fb_video_mode_enable(fb_video_enable);
+	return true;
 }
 
 static void onvif_video_mode_close(void)
@@ -987,7 +992,10 @@ static void connect_ipc_btn_up(lv_obj_t *obj)
 	{
 		return;
 	}
-	onvif_video_mode_open(obj->obj_data == IPCAMERA1 ? user_data_get()->camera1.url : user_data_get()->camera2.url, true);
+	if (!onvif_video_mode_open(obj->obj_data == IPCAMERA1 ? user_data_get()->camera1.url : user_data_get()->camera2.url, true)) {
+		ipc_msg_windows_start(text_str(STR_LINK_DEVICE_FAILED));
+		return;
+	}
 	ipc_preview_create(obj->obj_data == IPCAMERA1 ? user_data_get()->camera1.ip : user_data_get()->camera2.ip, obj->obj_data);
 }
 
@@ -1277,8 +1285,10 @@ static void ipc_search_task(struct _lv_task_t *task_t)
 					pstr += 2;
 					memset(ipcamera_temp_info.url, 0, sizeof(ipcamera_temp_info.url));
 					sprintf(ipcamera_temp_info.url, "rtsp://%s:%s@%s", ipcamera_temp_info.name, ipcamera_temp_info.pwd, pstr);
-					onvif_video_mode_open(ipcamera_temp_info.url, true);
-					ipc_preview_create(sat_ipcamera_ipaddr_get(curr_select_ipc_index), IPC_UNKNOWN);
+					if (onvif_video_mode_open(ipcamera_temp_info.url, true))
+						ipc_preview_create(sat_ipcamera_ipaddr_get(curr_select_ipc_index), IPC_UNKNOWN);
+					else
+						ipc_msg_windows_start(text_str(STR_LINK_DEVICE_FAILED));
 				}
 				else
 				{
@@ -1602,9 +1612,16 @@ static void affirm_btn_up(lv_obj_t *obj)
 		}
 	}
 
-	onvif_video_mode_open(ipcamera_temp_info.url, false);
-
 	register_rtsp_callback(manually_link_backfunc);
+	if (!onvif_video_mode_open(ipcamera_temp_info.url, false)) {
+		register_rtsp_callback(NULL);
+		if (msg_loading_t) lv_obj_del_reload(&msg_loading_t);
+		if (manually_link_t) {
+			lv_task_del(manually_link_t);
+			manually_link_t = NULL;
+		}
+		ipc_msg_windows_start(text_str(STR_LINK_DEVICE_FAILED));
+	}
 	return;
 }
 

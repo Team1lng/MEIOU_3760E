@@ -1,4 +1,5 @@
 #include "network_common.h"
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -163,8 +164,8 @@ bool get_tuya_audio_ring_buffer_append_status(void)
 	return tuya_audio_ring_buffer_append;
 }
 
-static bool network_audio_send_thread_run = false;
-static bool networK_audio_send_task_run = false;
+static atomic_bool network_audio_send_thread_run = false;
+static atomic_bool networK_audio_send_task_run = false;
 static bool network_audio_send_ready = false;
 static int audio_package_send_fd = -1;
 static bool network_audio_send_socket_open(void)
@@ -379,12 +380,12 @@ static void *network_audio_send_package_task(void *arg)
 	network_audio_send_socket_close();
 	network_audio_send_release_all();
 
-	network_audio_send_thread_run = false;
 
 	// close(send_audio_fd);
 	// send_audio_fd = -1;
 	// system("sync");
 	network_audio_send_eth_id = -1;
+	network_audio_send_thread_run = false;
 	printf("===========<<< network audio send finish >>>===========\n");
 	ak_thread_exit();
 	return NULL;
@@ -436,7 +437,13 @@ bool network_audio_send_package_open(unsigned long id)
 	// }
 
 	ak_pthread_t thread_id;
-	ak_thread_create(&thread_id, network_audio_send_package_task, NULL, ANYKA_THREAD_NORMAL_STACK_SIZE, -1);
+	network_audio_send_thread_run = true;
+	if (ak_thread_create(&thread_id, network_audio_send_package_task, NULL, ANYKA_THREAD_NORMAL_STACK_SIZE, -1) != 0) {
+		network_audio_send_thread_run = false;
+		networK_audio_send_task_run = false;
+		network_audio_send_eth_id = -1;
+		return false;
+	}
 	ak_thread_detach(thread_id);
 
 	return true;
@@ -475,8 +482,8 @@ bool network_audio_send_package_push(char type, const char *data, int len, bool 
 }
 
 static int network_audio_receive_eth_id = 0;
-static bool network_audio_receive_thread_run = false;
-static bool networK_audio_receive_task_run = false;
+static atomic_bool network_audio_receive_thread_run = false;
+static atomic_bool networK_audio_receive_task_run = false;
 static int audio_package_receive_fd = -1;
 static bool network_audio_receive_socket_open(void)
 {
@@ -775,8 +782,8 @@ static void *network_audio_receive_package_task(void *arg)
 		ak_mem_free(node.data);
 	}
 	network_audio_receive_socket_close();
-	network_audio_receive_thread_run = false;
 	network_audio_receive_eth_id = -1;
+	network_audio_receive_thread_run = false;
 	// close(fb);
 	printf("===========<<< network audio receive finish >>>===========\n");
 	ak_thread_exit();
@@ -816,7 +823,13 @@ bool network_audio_receive_package_open(unsigned long id)
 	network_audio_receive_eth_id = id;
 	networK_audio_receive_task_run = true;
 	ak_pthread_t thread_id;
-	ak_thread_create(&thread_id, network_audio_receive_package_task, NULL, ANYKA_THREAD_NORMAL_STACK_SIZE, -1);
+	network_audio_receive_thread_run = true;
+	if (ak_thread_create(&thread_id, network_audio_receive_package_task, NULL, ANYKA_THREAD_NORMAL_STACK_SIZE, -1) != 0) {
+		network_audio_receive_thread_run = false;
+		networK_audio_receive_task_run = false;
+		network_audio_receive_eth_id = -1;
+		return false;
+	}
 	ak_thread_detach(thread_id);
 
 	return true;
@@ -830,4 +843,10 @@ bool network_audio_receive_package_close(void)
 	}
 	networK_audio_receive_task_run = false;
 	return true;
+}
+
+/* Includes queued workers that have not reached their entry function. */
+bool network_audio_workers_running(void)
+{
+	return network_audio_send_thread_run || network_audio_receive_thread_run;
 }

@@ -187,6 +187,8 @@ typedef struct
   unsigned long last_len;          /* Length of last frame written */
   int must_use_index;              /* Flag if frames are duplicated */
   off_t movi_start;
+  off_t movi_end;
+  off_t record_end;         /* End of the current sequential RIFF record list. */
   
   int anum;            // total number of audio tracks 
   int aptr;            // current audio working track 
@@ -312,6 +314,9 @@ long AVI_audio_codecf_offset(avi_t *AVI);
 long AVI_video_codech_offset(avi_t *AVI);
 long AVI_video_codecf_offset(avi_t *AVI);
 
+/* Inspect one RIFF chunk and advance. Return 1 for a video frame, 2 for a
+ * skipped chunk, 0 at the end of movi, or -1 on I/O/format errors. */
+int AVI_next_video_chunk(avi_t *AVI, off_t *offset, size_t *length);
 int  AVI_read_data(avi_t *AVI, char *vidbuf, long max_vidbuf,
                                char *audbuf, long max_audbuf,
                                long *len);

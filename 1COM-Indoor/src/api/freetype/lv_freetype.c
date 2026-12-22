@@ -7,6 +7,7 @@
  *      INCLUDES
  *********************/
 #include "lv_freetype.h"
+#include "monitor_exit_trace.h"
 #include "ft2build.h"
 #include FT_FREETYPE_H
 #include FT_GLYPH_H
@@ -62,6 +63,16 @@ static void lv_ft_font_destroy_nocache(lv_font_t * font);
 *  STATIC VARIABLES
 **********************/
 static FT_Library library;
+
+#if PERF_TRACE_VERBOSE
+/* The deferred UI task lends its accumulator only for synchronous lookups. */
+static _Thread_local struct monitor_glyph_cost *glyph_cost;
+
+void monitor_exit_glyph_scope(struct monitor_glyph_cost *target)
+{
+    glyph_cost = target;
+}
+#endif
 
 #if LV_USE_FT_CACHE_MANAGER
     static FTC_Manager cache_manager;
@@ -206,6 +217,15 @@ static bool get_glyph_dsc_cb_cache(const lv_font_t * font,
 
     FT_Face face;
     FTC_FaceID face_id = (FTC_FaceID)dsc->face_id;
+#if PERF_TRACE_VERBOSE
+    struct monitor_glyph_cost *cost = glyph_cost;
+    perf_trace_stamp start, mapped;
+    if(cost) start = perf_trace_now();
+#if PERF_TRACE_EXIT_PHASE_USAGE
+    struct monitor_usage_point face_start;
+    if(cost) monitor_usage_capture(&face_start, perf_trace_now());
+#endif
+#endif
     FTC_Manager_LookupFace(cache_manager, face_id, &face);
     FT_UInt charmap_index = FT_Get_Charmap_Index(face->charmap);
     FT_UInt glyph_index = FTC_CMapCache_Lookup(cmap_cache, face_id, charmap_index, unicode_letter);
@@ -216,8 +236,29 @@ static bool get_glyph_dsc_cb_cache(const lv_font_t * font,
     desc_type.height = dsc->height;
     desc_type.width = dsc->height;
 
+#if PERF_TRACE_VERBOSE
+    if(cost) {
+        mapped = perf_trace_now();
+#if PERF_TRACE_EXIT_PHASE_USAGE
+        mapped = monitor_usage_cost_end(&cost->face_usage, &face_start, mapped);
+#endif
+    }
+#endif
 #if LV_USE_FT_SBIT_CACHE
     FT_Error error = FTC_SBitCache_Lookup(sbit_cache, &desc_type, glyph_index, &sbit, NULL);
+#else
+    FT_Error error = FTC_ImageCache_Lookup(image_cache, &desc_type, glyph_index, &image_glyph, NULL);
+#endif
+#if PERF_TRACE_VERBOSE
+    if(cost) {
+        perf_trace_stamp end = perf_trace_now();
+        ++cost->calls;
+        if(error) ++cost->errors;
+        monitor_trace_add_duration(&cost->face_map, start, mapped);
+        monitor_trace_add_duration(&cost->bitmap, mapped, end);
+    }
+#endif
+#if LV_USE_FT_SBIT_CACHE
     if(error) {
         LV_LOG_ERROR("SBitCache_Lookup error");
         return false;
@@ -230,7 +271,6 @@ static bool get_glyph_dsc_cb_cache(const lv_font_t * font,
     dsc_out->ofs_y = sbit->top - sbit->height; /*Y offset of the bitmap measured from the as line*/
     dsc_out->bpp = 8;               /*Bit per pixel: 1/2/4/8*/
 #else
-    FT_Error error = FTC_ImageCache_Lookup(image_cache, &desc_type, glyph_index, &image_glyph, NULL);
     if(error) {
         LV_LOG_ERROR("ImageCache_Lookup error");
         return false;

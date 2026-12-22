@@ -16,6 +16,10 @@
 #include "../lv_misc/lv_task.h"
 #include "../lv_misc/lv_math.h"
 
+#if defined(PERF_TRACE_VERBOSE) && PERF_TRACE_VERBOSE
+#include "../../../include/api/monitor_exit_trace.h"
+#endif
+
 /*********************
  *      DEFINES
  *********************/
@@ -51,6 +55,7 @@ static bool indev_reset_check(lv_indev_proc_t * proc);
  **********************/
 static lv_indev_t * indev_act;
 static lv_obj_t * indev_obj_act = NULL;
+static bool (*press_recheck)(const lv_indev_t *);
 
 /**********************
  *      MACROS
@@ -91,6 +96,9 @@ void _lv_indev_read_task(lv_task_t * task)
     do {
         /*Read the data*/
         more_to_read = _lv_indev_read(indev_act, &data);
+#if defined(PERF_TRACE_VERBOSE) && PERF_TRACE_VERBOSE
+        monitor_touch_trace_delivered(indev_act);
+#endif
 
         /*The active object might deleted even in the read function*/
         indev_proc_reset_query_handler(indev_act);
@@ -120,6 +128,15 @@ void _lv_indev_read_task(lv_task_t * task)
         }
         /*Handle reset query if it happened in during processing*/
         indev_proc_reset_query_handler(indev_act);
+#if defined(PERF_TRACE_VERBOSE) && PERF_TRACE_VERBOSE
+        monitor_touch_trace_sample_done(indev_act);
+#endif
+        /* A release can arrive during the press callback or focus transfer. */
+        if(press_recheck) {
+            if(!more_to_read && indev_obj_act && !indev_act->proc.disabled && !indev_act->proc.wait_until_release)
+                more_to_read = press_recheck(indev_act);
+            press_recheck = NULL;
+        }
     } while(more_to_read);
 
     /*End of indev processing, so no act indev*/
@@ -127,6 +144,13 @@ void _lv_indev_read_task(lv_task_t * task)
     indev_obj_act = NULL;
 
     LV_LOG_TRACE("indev read task finished");
+}
+
+void _lv_indev_recheck_after_press(const lv_obj_t * obj, bool (*ready)(const lv_indev_t *))
+{
+    if(indev_act && indev_act->driver.type == LV_INDEV_TYPE_POINTER &&
+       indev_act->proc.state == LV_INDEV_STATE_PR && obj && obj == indev_obj_act)
+        press_recheck = ready;
 }
 
 /**
@@ -374,6 +398,9 @@ lv_res_t lv_indev_finish_drag(lv_indev_t * indev)
 void lv_indev_wait_release(lv_indev_t * indev)
 {
     if(indev == NULL)return;
+#if defined(PERF_TRACE_VERBOSE) && PERF_TRACE_VERBOSE
+    monitor_touch_trace_cancel(indev);
+#endif
     indev->proc.wait_until_release = 1;
 }
 
@@ -433,7 +460,18 @@ static void indev_pointer_proc(lv_indev_t * i, lv_indev_data_t * data)
     i->proc.types.pointer.act_point.y = data->point.y;
 
     if(i->proc.state == LV_INDEV_STATE_PR) {
+#if defined(PERF_TRACE_VERBOSE) && PERF_TRACE_VERBOSE
+        bool trace_press_active = monitor_touch_trace_press_active(i);
+        perf_trace_stamp press_proc_start = {-1, -1};
+        if(trace_press_active)
+            press_proc_start = perf_trace_now();
+#endif
         indev_proc_press(&i->proc);
+#if defined(PERF_TRACE_VERBOSE) && PERF_TRACE_VERBOSE
+        if(trace_press_active)
+            monitor_touch_trace_phase_record(i, MONITOR_TOUCH_PHASE_PRESS_PROC,
+                                             press_proc_start, perf_trace_now());
+#endif
     }
     else {
         indev_proc_release(&i->proc);
@@ -863,6 +901,12 @@ static void indev_button_proc(lv_indev_t * i, lv_indev_data_t * data)
 static void indev_proc_press(lv_indev_proc_t * proc)
 {
     indev_obj_act = proc->types.pointer.act_obj;
+#if defined(PERF_TRACE_VERBOSE) && PERF_TRACE_VERBOSE
+    bool trace_press_active = monitor_touch_trace_press_active(indev_act);
+    perf_trace_stamp press_search_start = {-1, -1};
+    if(trace_press_active)
+        press_search_start = perf_trace_now();
+#endif
 
     if(proc->wait_until_release != 0) return;
 
@@ -909,6 +953,9 @@ static void indev_proc_press(lv_indev_proc_t * proc)
             /*Save the obj because in special cases `act_obj` can change in the signal function*/
             lv_obj_t * last_obj = proc->types.pointer.act_obj;
 
+#if defined(PERF_TRACE_VERBOSE) && PERF_TRACE_VERBOSE
+            monitor_touch_trace_cancel(indev_act);
+#endif
             last_obj->signal_cb(last_obj, LV_SIGNAL_PRESS_LOST, indev_act);
             if(indev_reset_check(proc)) return;
             lv_event_send(last_obj, LV_EVENT_PRESS_LOST, NULL);
@@ -948,16 +995,58 @@ static void indev_proc_press(lv_indev_proc_t * proc)
             }
 
             /*Send a signal about the press*/
+#if defined(PERF_TRACE_VERBOSE) && PERF_TRACE_VERBOSE
+            perf_trace_stamp signal_start = {-1, -1};
+            if(trace_press_active) {
+                signal_start = perf_trace_now();
+                monitor_touch_trace_phase_record(indev_act, MONITOR_TOUCH_PHASE_PRESS_SEARCH,
+                                                 press_search_start, signal_start);
+                monitor_touch_trace_usage(indev_act, indev_obj_act, MONITOR_TOUCH_PHASE_PRESS_SIGNAL,
+                                          true, signal_start);
+            }
+#endif
             indev_obj_act->signal_cb(indev_obj_act, LV_SIGNAL_PRESSED, indev_act);
+#if defined(PERF_TRACE_VERBOSE) && PERF_TRACE_VERBOSE
+            if(trace_press_active) {
+                perf_trace_stamp signal_end = perf_trace_now();
+                monitor_touch_trace_usage(indev_act, indev_obj_act, MONITOR_TOUCH_PHASE_PRESS_SIGNAL,
+                                          false, signal_end);
+                monitor_touch_trace_phase_record(indev_act, MONITOR_TOUCH_PHASE_PRESS_SIGNAL,
+                                                 signal_start, signal_end);
+            }
+#endif
             if(indev_reset_check(proc)) return;
 
+#if defined(PERF_TRACE_VERBOSE) && PERF_TRACE_VERBOSE
+            monitor_touch_trace_event(indev_act, indev_obj_act, true);
+#endif
             lv_event_send(indev_obj_act, LV_EVENT_PRESSED, NULL);
+#if defined(PERF_TRACE_VERBOSE) && PERF_TRACE_VERBOSE
+            monitor_touch_trace_press_return(indev_act);
+#endif
             if(indev_reset_check(proc)) return;
 
             if(indev_act->proc.wait_until_release) return;
 
             /*Handle focus*/
+#if defined(PERF_TRACE_VERBOSE) && PERF_TRACE_VERBOSE
+            perf_trace_stamp focus_start = {-1, -1};
+            if(trace_press_active) {
+                focus_start = perf_trace_now();
+                monitor_touch_trace_usage(indev_act, indev_obj_act, MONITOR_TOUCH_PHASE_PRESS_FOCUS,
+                                          true, focus_start);
+            }
+#endif
             indev_click_focus(&indev_act->proc);
+#if defined(PERF_TRACE_VERBOSE) && PERF_TRACE_VERBOSE
+            if(trace_press_active) {
+                perf_trace_stamp focus_end = perf_trace_now();
+                monitor_touch_trace_usage(indev_act, indev_obj_act, MONITOR_TOUCH_PHASE_PRESS_FOCUS,
+                                          false, focus_end);
+                monitor_touch_trace_phase_record(indev_act, MONITOR_TOUCH_PHASE_PRESS_FOCUS,
+                                                 focus_start, focus_end);
+            }
+#endif
             if(indev_reset_check(proc)) return;
 
         }
@@ -985,9 +1074,19 @@ static void indev_proc_press(lv_indev_proc_t * proc)
 
     /*If there is active object and it can be dragged run the drag*/
     if(indev_obj_act != NULL) {
+#if defined(PERF_TRACE_VERBOSE) && PERF_TRACE_VERBOSE
+        perf_trace_stamp pressing_events_start = {-1, -1};
+        if(trace_press_active)
+            pressing_events_start = perf_trace_now();
+#endif
         indev_obj_act->signal_cb(indev_obj_act, LV_SIGNAL_PRESSING, indev_act);
         if(indev_reset_check(proc)) return;
         lv_event_send(indev_obj_act, LV_EVENT_PRESSING, NULL);
+#if defined(PERF_TRACE_VERBOSE) && PERF_TRACE_VERBOSE
+        if(trace_press_active)
+            monitor_touch_trace_phase_record(indev_act, MONITOR_TOUCH_PHASE_PRESSING_EVENTS,
+                                             pressing_events_start, perf_trace_now());
+#endif
         if(indev_reset_check(proc)) return;
         if(indev_act->proc.wait_until_release) return;
 
@@ -1060,9 +1159,6 @@ static void indev_proc_release(lv_indev_proc_t * proc)
                 lv_event_send(indev_obj_act, LV_EVENT_CLICKED, NULL);
                 if(indev_reset_check(proc)) return;
             }
-
-            lv_event_send(indev_obj_act, LV_EVENT_RELEASED, NULL);
-            if(indev_reset_check(proc)) return;
         }
         /* The simple case: `act_obj` was not protected against press lost.
          * If it is already not pressed then `indev_proc_press` would set `indev_obj_act = NULL`*/
@@ -1079,10 +1175,17 @@ static void indev_proc_release(lv_indev_proc_t * proc)
                 lv_event_send(indev_obj_act, LV_EVENT_CLICKED, NULL);
                 if(indev_reset_check(proc)) return;
             }
-
-            lv_event_send(indev_obj_act, LV_EVENT_RELEASED, NULL);
-            if(indev_reset_check(proc)) return;
         }
+
+#if defined(PERF_TRACE_VERBOSE) && PERF_TRACE_VERBOSE
+        const lv_indev_t * releasing_indev = indev_act;
+        monitor_touch_trace_event(releasing_indev, indev_obj_act, false);
+#endif
+        lv_event_send(indev_obj_act, LV_EVENT_RELEASED, NULL);
+#if defined(PERF_TRACE_VERBOSE) && PERF_TRACE_VERBOSE
+        monitor_touch_trace_cancel(releasing_indev);
+#endif
+        if(indev_reset_check(proc)) return;
 
         /*Send LV_EVENT_DRAG_THROW_BEGIN if required */
         /*If drag parent is active check recursively the drag_parent attribute*/
@@ -1120,6 +1223,9 @@ static void indev_proc_release(lv_indev_proc_t * proc)
 static void indev_proc_reset_query_handler(lv_indev_t * indev)
 {
     if(indev->proc.reset_query) {
+#if defined(PERF_TRACE_VERBOSE) && PERF_TRACE_VERBOSE
+        monitor_touch_trace_cancel(indev);
+#endif
         indev->proc.types.pointer.act_obj           = NULL;
         indev->proc.types.pointer.last_obj          = NULL;
         indev->proc.types.pointer.drag_limit_out    = 0;

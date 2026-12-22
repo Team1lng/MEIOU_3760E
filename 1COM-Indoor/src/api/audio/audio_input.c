@@ -6,6 +6,7 @@
 #include "ak_mem.h"
 #include "tuya_g711_utils.h"
 #include "leo_api.h"
+#include <stdatomic.h>
 
 #ifdef AUDIO_CONFIG_DEFAULT
 #include "audio_config_default.h"
@@ -16,9 +17,14 @@
 bool video_record_data_push(record_data_node *node);
 bool network_audio_send_package_push(char type, const char *data, int len, bool ring_back);
 
-static bool audio_input_task_run = false;
-static bool audio_input_thread_fun = false;
-static bool audio_input_capture = false;
+static atomic_bool audio_input_task_run = false;
+static atomic_bool audio_input_thread_fun = false;
+static atomic_bool audio_input_capture = false;
+
+bool audio_input_is_running(void)
+{
+	return audio_input_thread_fun;
+}
 
 // static void setup_default_audio_argument(void *audio_args, char args_type)
 // {
@@ -57,7 +63,7 @@ static bool audio_input_capture = false;
 // 	return;
 // }
 
-static int audio_input_device_open(void)
+static int audio_input_device_open(bool *aec_enabled)
 {
 	int ai_handle_id = -1;
 	struct ak_audio_in_param ai_param;
@@ -87,7 +93,7 @@ static int audio_input_device_open(void)
 	// struct ak_audio_aec_attr aec_attr;
 	// setup_default_audio_argument(&aec_attr, 3);
 	ak_ai_set_aec_attr(ai_handle_id, &user_ai_aec_attr);
-	ak_ai_enable_aec(ai_handle_id, AUDIO_FUNC_ENABLE);
+	*aec_enabled = ak_ai_enable_aec(ai_handle_id, AUDIO_FUNC_ENABLE) == 0;
 
 	// struct ak_audio_aslc_attr aslc_attr;
 	// setup_default_audio_argument(&aslc_attr, 4);
@@ -134,75 +140,74 @@ static int audio_input_device_open(void)
 
 	return ai_handle_id;
 }
-static void audio_input_device_close(int hand_id)
+static void audio_input_device_close(int handle, bool capturing, bool aec_enabled)
 {
-	if (hand_id != -1)
-	{
-		ak_ai_close(hand_id);
-	}
+	extern unsigned long long os_get_ms(void);
+	unsigned long long start = os_get_ms();
+	/* Only the capture worker touches the SDK handle. No frame is held here. */
+	int aec_rc = aec_enabled ? ak_ai_enable_aec(handle, AUDIO_FUNC_DISABLE) : 0;
+	unsigned long long aec_done = os_get_ms();
+	int stop_rc = capturing ? ak_ai_stop_capture(handle) : 0;
+	unsigned long long stopped = os_get_ms();
+	int close_rc = ak_ai_close(handle);
+	unsigned long long done = os_get_ms();
+	if (done - start >= 100 || aec_rc || stop_rc || close_rc)
+		printf("[PERF] ai_close: aec=%llu ms stop=%llu ms close=%llu ms rc=%d/%d/%d\n",
+		       aec_done - start, stopped - aec_done, done - stopped, aec_rc, stop_rc, close_rc);
 }
+
 static void *audio_input_task(void *arg)
 {
-	audio_input_thread_fun = true;
+	bool aec_enabled = false;
+	bool capturing = false;
+	/* Private to this worker, no allocator contention at hangup. */
+	char alaw_buffer[512];
+	int hand_id = audio_input_task_run ? audio_input_device_open(&aec_enabled) : -1;
+	if (hand_id < 0 || !audio_input_task_run)
+		goto finish;
+	capturing = ak_ai_start_capture(hand_id) == 0;
+	if (!capturing)
+		goto finish;
 
-	int hand_id = audio_input_device_open();
-
-	ak_ai_start_capture(hand_id);
-
-	ak_sleep_ms(100);
+	/* Nonblocking reads handle startup without delaying a quick hangup. */
 	struct frame pcm_frame = {0};
-
-	char *alaw_buffer = NULL;
-	int read_size = 0;
+	unsigned int read_size = 0;
 	while (audio_input_task_run == true)
 	{
 		memset(&pcm_frame, 0, sizeof(struct frame));
 		if (ak_ai_get_frame(hand_id, &pcm_frame, 0) == 0)
 		{
-			if (audio_input_capture == true)
+			unsigned int offset = 0;
+			while (audio_input_task_run && audio_input_capture && pcm_frame.data &&
+			       pcm_frame.len - offset >= sizeof(unsigned short))
 			{
-				// video_record_data_push(0, pcm_frame.data,  pcm_frame.len, false);
-				// printf("pcm_frame.len ================>%d\n\r",pcm_frame.len);
-				// int alaw_buffer_size = pcm_frame.len / 2;
-				// alaw_buffer = ak_mem_alloc(MODULE_ID_APP,alaw_buffer_size);
-				// if(alaw_buffer == NULL)
-				// {
-				// 	printf("Error while allocating memory for alaw_buffer.\n");
-				// 	continue;
-				// }
-
-				// pcm16_to_alaw(pcm_frame.len,(const char *)pcm_frame.data,alaw_buffer);
-				// network_audio_send_package_push(0,alaw_buffer, alaw_buffer_size);
-				// ak_mem_free(alaw_buffer);
-				// alaw_buffer = NULL;
-
-#define ALAW_BUFFER_MAX 512
-				if (alaw_buffer == NULL)
-				{
-					alaw_buffer = ak_mem_alloc(MODULE_ID_APP, ALAW_BUFFER_MAX);
-					read_size = 0;
-				}
-
-				if (read_size + (pcm_frame.len / 2) > ALAW_BUFFER_MAX)
-				{
+				unsigned int bytes = pcm_frame.len - offset;
+				if (bytes > 2 * sizeof(alaw_buffer))
+					bytes = 2 * sizeof(alaw_buffer);
+				bytes &= ~1U;
+				if (read_size + bytes / 2 > sizeof(alaw_buffer)) {
 					network_audio_send_package_push(0, alaw_buffer, read_size, false);
 					read_size = 0;
 				}
-				int encode_size = 0;
-				tuya_g711_encode(TUYA_G711_A_LAW, (short unsigned int *)pcm_frame.data, pcm_frame.len, (unsigned char *)&alaw_buffer[read_size], (unsigned int *)&encode_size);
-				read_size += encode_size;
+				unsigned int encoded = 0;
+				tuya_g711_encode(TUYA_G711_A_LAW, (unsigned short *)(pcm_frame.data + offset),
+				                 bytes, (unsigned char *)alaw_buffer + read_size, &encoded);
+				if (!encoded || encoded > sizeof(alaw_buffer) - read_size)
+					break;
+				read_size += encoded;
+				offset += bytes;
 			}
 			ak_ai_release_frame(hand_id, &pcm_frame);
 		}
-		ak_sleep_ms(1);
+		if (audio_input_task_run)
+			ak_sleep_ms(1);
 	}
-	ak_ai_stop_capture(hand_id);
-	audio_input_device_close(hand_id);
+finish:
+	audio_input_task_run = false;
+	audio_input_capture = false;
+	if (hand_id >= 0)
+		audio_input_device_close(hand_id, capturing, aec_enabled);
 	audio_input_thread_fun = false;
-	ak_mem_free(alaw_buffer);
-	alaw_buffer = NULL;
-
-	printf("%s audio_input_device_close over.............\n\r", __func__);
 	ak_thread_exit();
 	return NULL;
 }
@@ -237,7 +242,12 @@ bool audio_input_open(void)
 	audio_input_task_run = true;
 	audio_input_capture = false;
 	ak_pthread_t thread_id;
-	ak_thread_create(&thread_id, audio_input_task, NULL, ANYKA_THREAD_NORMAL_STACK_SIZE, -1);
+	audio_input_thread_fun = true;
+	if (ak_thread_create(&thread_id, audio_input_task, NULL, ANYKA_THREAD_NORMAL_STACK_SIZE, -1) != 0) {
+		audio_input_thread_fun = false;
+		audio_input_task_run = false;
+		return false;
+	}
 	ak_thread_detach(thread_id);
 	return true;
 }
@@ -263,10 +273,5 @@ bool audio_input_stop(void)
 }
 bool audio_input_close(void)
 {
-	if (audio_input_task_run == false)
-	{
-		return false;
-	}
-	audio_input_task_run = false;
-	return true;
+	return atomic_exchange(&audio_input_task_run, false);
 }

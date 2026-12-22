@@ -116,6 +116,10 @@ typedef struct _lv_img_decoder_dsc {
      *  MUST be set in `open` function*/
     const uint8_t * img_data;
 
+    /**Allocated pixel-buffer capacity owned by the decoder, not the converted image size.
+     * Zero for borrowed data and after closing the decoder.*/
+    uint32_t cache_bytes;
+
     /** How much time did it take to open the image. [ms]
      *  If not set `lv_img_cache` will measure and set the time to open*/
     uint32_t time_to_open;

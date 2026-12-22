@@ -17,25 +17,25 @@
 @ warning: MPC header version 1.0.3 differs from library version 1.2.1.
 @ GGC heuristics: --param ggc-min-expand=100 --param ggc-min-heapsize=131072
 @ 传递的选项：  -nostdinc
-@ -I /home/leo/workspace/MEIOU/SDK/AK37E_SDK_V1.05/os/kernel/arch/arm/include
+@ -I /home/leo/workspace/MEIOU_3760E/AK37E_SDK_V1.05/os/kernel/arch/arm/include
 @ -I arch/arm/include/generated/uapi -I arch/arm/include/generated
-@ -I /home/leo/workspace/MEIOU/SDK/AK37E_SDK_V1.05/os/kernel/include
+@ -I /home/leo/workspace/MEIOU_3760E/AK37E_SDK_V1.05/os/kernel/include
 @ -I include
-@ -I /home/leo/workspace/MEIOU/SDK/AK37E_SDK_V1.05/os/kernel/arch/arm/include/uapi
+@ -I /home/leo/workspace/MEIOU_3760E/AK37E_SDK_V1.05/os/kernel/arch/arm/include/uapi
 @ -I arch/arm/include/generated/uapi
-@ -I /home/leo/workspace/MEIOU/SDK/AK37E_SDK_V1.05/os/kernel/include/uapi
+@ -I /home/leo/workspace/MEIOU_3760E/AK37E_SDK_V1.05/os/kernel/include/uapi
 @ -I include/generated/uapi
-@ -I /home/leo/workspace/MEIOU/SDK/AK37E_SDK_V1.05/os/kernel/. -I .
-@ -I /home/leo/workspace/MEIOU/SDK/AK37E_SDK_V1.05/os/kernel/arch/arm/mach-anycloud/include
-@ -iprefix /home/leo/workspace/MEIOU/SDK/AK37E_SDK_V1.05/compilat_tool/arm-anykav500-linux-uclibcgnueabi/bin/../lib/gcc/arm-anykav500-linux-uclibcgnueabi/4.9.4/
-@ -isysroot /home/leo/workspace/MEIOU/SDK/AK37E_SDK_V1.05/compilat_tool/arm-anykav500-linux-uclibcgnueabi/arm-anykav500-linux-uclibcgnueabi/sysroot
+@ -I /home/leo/workspace/MEIOU_3760E/AK37E_SDK_V1.05/os/kernel/. -I .
+@ -I /home/leo/workspace/MEIOU_3760E/AK37E_SDK_V1.05/os/kernel/arch/arm/mach-anycloud/include
+@ -iprefix /home/leo/workspace/MEIOU_3760E/AK37E_SDK_V1.05/compilat_tool/arm-anykav500-linux-uclibcgnueabi/bin/../lib/gcc/arm-anykav500-linux-uclibcgnueabi/4.9.4/
+@ -isysroot /home/leo/workspace/MEIOU_3760E/AK37E_SDK_V1.05/compilat_tool/arm-anykav500-linux-uclibcgnueabi/arm-anykav500-linux-uclibcgnueabi/sysroot
 @ -D __KERNEL__ -D __LINUX_ARM_ARCH__=5 -U arm -D CC_HAVE_ASM_GOTO
 @ -D KBUILD_STR(s)=#s -D KBUILD_BASENAME=KBUILD_STR(bounds)
 @ -D KBUILD_MODNAME=KBUILD_STR(bounds)
-@ -isystem /home/leo/workspace/MEIOU/SDK/AK37E_SDK_V1.05/compilat_tool/arm-anykav500-linux-uclibcgnueabi/bin/../lib/gcc/arm-anykav500-linux-uclibcgnueabi/4.9.4/include
-@ -include /home/leo/workspace/MEIOU/SDK/AK37E_SDK_V1.05/os/kernel/include/linux/kconfig.h
+@ -isystem /home/leo/workspace/MEIOU_3760E/AK37E_SDK_V1.05/compilat_tool/arm-anykav500-linux-uclibcgnueabi/bin/../lib/gcc/arm-anykav500-linux-uclibcgnueabi/4.9.4/include
+@ -include /home/leo/workspace/MEIOU_3760E/AK37E_SDK_V1.05/os/kernel/include/linux/kconfig.h
 @ -MD kernel/.bounds.s.d
-@ /home/leo/workspace/MEIOU/SDK/AK37E_SDK_V1.05/os/kernel/kernel/bounds.c
+@ /home/leo/workspace/MEIOU_3760E/AK37E_SDK_V1.05/os/kernel/kernel/bounds.c
 @ -mlittle-endian -mapcs -mno-sched-prolog -mabi=aapcs-linux
 @ -mno-thumb-interwork -mfpu=vfp -marm -march=armv5te -mtune=arm9tdmi
 @ -mfloat-abi=soft -mtls-dialect=gnu -auxbase-strip kernel/bounds.s -O2
@@ -96,15 +96,15 @@ main:
 	stmfd	sp!, {fp, ip, lr, pc}	@,
 	sub	fp, ip, #4	@,,
 #APP
-@ 18 "/home/leo/workspace/MEIOU/SDK/AK37E_SDK_V1.05/os/kernel/kernel/bounds.c" 1
+@ 18 "/home/leo/workspace/MEIOU_3760E/AK37E_SDK_V1.05/os/kernel/kernel/bounds.c" 1
 	
 .ascii "->NR_PAGEFLAGS #21 __NR_PAGEFLAGS"	@
 @ 0 "" 2
-@ 19 "/home/leo/workspace/MEIOU/SDK/AK37E_SDK_V1.05/os/kernel/kernel/bounds.c" 1
+@ 19 "/home/leo/workspace/MEIOU_3760E/AK37E_SDK_V1.05/os/kernel/kernel/bounds.c" 1
 	
 .ascii "->MAX_NR_ZONES #2 __MAX_NR_ZONES"	@
 @ 0 "" 2
-@ 23 "/home/leo/workspace/MEIOU/SDK/AK37E_SDK_V1.05/os/kernel/kernel/bounds.c" 1
+@ 23 "/home/leo/workspace/MEIOU_3760E/AK37E_SDK_V1.05/os/kernel/kernel/bounds.c" 1
 	
 .ascii "->SPINLOCK_SIZE #0 sizeof(spinlock_t)"	@
 @ 0 "" 2

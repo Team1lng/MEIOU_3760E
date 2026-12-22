@@ -1,3 +1,4 @@
+#include "system_time.h"
 #include "layout_define.h"
 #include "leo_api.h"
 #include <time.h>
@@ -72,8 +73,11 @@ void time_calibrate_task(lv_task_t *task)
 		raw += TIME_DRIFT_COMPENSATION_SEC;
 
 		struct timeval tv = {.tv_sec = raw, .tv_usec = 0};
-		settimeofday(&tv, NULL);
-		system("hwclock -w");
+		if (settimeofday(&tv, NULL) < 0) {
+			perror("time drift correction");
+			return;
+		}
+		if (system_time_write_rtc() < 0) perror("write RTC");
 
 		struct tm tm;
 		localtime_r(&raw, &tm);
@@ -292,19 +296,13 @@ static void sys_rtc_time_get(struct tm *date)
 static void sys_rtc_time_set(struct tm *date)
 {
 	Debug("=============>>>\n\n");
-	char date_str[64] = {0};
-	date->tm_sec = 0; // 强制秒清零，确保每次设置时间后秒数从00开始，便于漂移测试
-	/***********************************
-	用安凯的api有时候无法保存时间,使用
-	date保存时间
-	格式为:%04d-%02d-%02d %02d:%02d:%02d
-	************************************/
-	sprintf(date_str, "date -s \"%04d-%02d-%02d %02d:%02d:%02d\"", date->tm_year, date->tm_mon, date->tm_mday, date->tm_hour, date->tm_min, date->tm_sec);
-	system(date_str);
-	/***********************************
-	将系统时间与RTC同步
-	************************************/
-	system("hwclock -w");
+	date->tm_sec = 0;
+	if (system_time_set_local(date) < 0)
+	{
+		perror("set local time");
+		return;
+	}
+	if (system_time_write_rtc() < 0) perror("write RTC");
 	extern bool standby_timer_reset(void);
 	standby_timer_reset();
 }

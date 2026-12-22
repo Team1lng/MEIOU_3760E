@@ -327,7 +327,7 @@ static int mmc_go_idle(struct mmc *mmc)
 
 static int sd_send_op_cond(struct mmc *mmc)
 {
-	int timeout = 1000;
+	int timeout = 400; /* 400 次 × ~2.5ms ≈ 1s */
 	int err;
 	struct mmc_cmd cmd;
 
@@ -352,8 +352,10 @@ static int sd_send_op_cond(struct mmc *mmc)
 		 * can set bit 7 (reserved for low voltages), but
 		 * how to manage low voltages SD card is not yet
 		 * specified.
+		 * 与内核 ak_mci 对齐：ocr_avail = MMC_VDD_32_33|MMC_VDD_33_34 = 3.2~3.4V。
+		 * 实测全范围 0xff8000 会让这张卡的 busy 位一直不置 1、初始化永远完不成。
 		 */
-		cmd.cmdarg = mmc_host_is_spi(mmc) ? 0 : (mmc->voltages & 0xff8000);
+		cmd.cmdarg = mmc_host_is_spi(mmc) ? 0 : 0x00300000;
 
 		if (mmc->version == SD_VERSION_2)
 			cmd.cmdarg |= OCR_HCS;
@@ -363,11 +365,26 @@ static int sd_send_op_cond(struct mmc *mmc)
 		if (err)
 			return err;
 
-		udelay(1000);
+		udelay(2000);
 	} while ((!(cmd.response[0] & OCR_BUSY)) && timeout--);
 
 	if (timeout <= 0)
-		return UNUSABLE_ERR;
+	{
+		/* 有些老卡/杂牌卡的 ACMD41 的 busy(bit31) 永远不置 1，但卡其实已经 ready
+		 * （CMD55 的 READY_FOR_DATA 已为 1、OCR 电压窗口也有效）。此时只要 OCR 的
+		 * 电压窗口非 0 就继续往下走，让后面的 CMD2/CMD3 去真正验证卡能不能用；
+		 * 若卡真没就绪，CMD2 会超时，流程照常失败，不会误判。
+		 */
+		if (cmd.response[0] & 0xff8000)
+		{
+			printf("acmd41 busy never set, but ocr=0x%08x valid, proceed anyway\n",
+				   cmd.response[0]);
+		}
+		else
+		{
+			return UNUSABLE_ERR;
+		}
+	}
 
 	if (mmc->version != SD_VERSION_2)
 		mmc->version = SD_VERSION_1_0;
@@ -1438,25 +1455,35 @@ static int mmc_startup(struct mmc *mmc)
 static int mmc_send_if_cond(struct mmc *mmc)
 {
 	struct mmc_cmd cmd;
-	int err;
+	int err = 0;
+	int i;
 
-	udelay(1000);
-	cmd.cmdidx = SD_CMD_SEND_IF_COND; // cdh:CMD8
-	/* We set the bit if the host supports voltages between 2.7 and 3.6 V */
-	cmd.cmdarg = ((mmc->voltages & 0xff8000) != 0) << 8 | 0xaa;
-	cmd.resp_type = MMC_RSP_R7;
+	/* 这张 SDHC 卡上电后要几秒才响应命令：第一次 CMD8 必然超时。
+	 * 所以这里每 100ms 轮询一次 CMD8（最多 60 次 = 6 秒），
+	 * 卡一醒就立刻往下走，不再反复 power-cycle 干等。
+	 * 卡真正醒来的时间会打印出来（cmd8 ok after N tries）。
+	 */
+	for (i = 0; i < 60; i++)
+	{
+		cmd.cmdidx = SD_CMD_SEND_IF_COND; // cdh:CMD8
+		cmd.cmdarg = ((mmc->voltages & 0xff8000) != 0) << 8 | 0xaa;
+		cmd.resp_type = MMC_RSP_R7;
+		cmd.response[0] = 0;
 
-	err = mmc_send_cmd(mmc, &cmd, NULL); // cdh:check ok
+		err = mmc_send_cmd(mmc, &cmd, NULL); // cdh:check ok
 
-	if (err)
-		return err;
+		if (!err && ((cmd.response[0] & 0xff) == 0xaa))
+		{
+			printf("MMC: cmd8 ok after %d tries (~%dms)\n", i + 1, (i + 1) * 100);
+			mmc->version = SD_VERSION_2;
+			return 0;
+		}
 
-	if ((cmd.response[0] & 0xff) != 0xaa)
-		return UNUSABLE_ERR;
-	else
-		mmc->version = SD_VERSION_2;
+		mdelay(100);
+	}
 
-	return 0;
+	printf("MMC: cmd8 no response after 60 tries (6s)\n");
+	return err ? err : UNUSABLE_ERR;
 }
 
 int mmc_register(struct mmc *mmc)
@@ -1554,8 +1581,13 @@ int mmc_start_init(struct mmc *mmc)
 	err = mmc_send_if_cond(mmc);
 	if (err)
 	{
-		printf("MMC: ak mmc mmc_send_if_cond Err!\n");
-		return err;
+		/* 关键：CMD8 只有 SD 2.0 卡才会响应。SD 1.x 卡和 MMC 卡本来就不回，
+		 * 这是正常现象（内核也是这么处理的）。原厂代码在这里直接 return，
+		 * 导致老 TF 卡在 u-boot 里永远初始化失败（内核能读、u-boot 读不到卡），
+		 * 改成打印一句后继续走 ACMD41；走到后面 sd_send_op_cond 才发现有没有卡。
+		 */
+		printf("MMC: cmd8 no response(err=%d), maybe SD1.x/MMC, continue init\n", err);
+		err = 0;
 	}
 	else
 	{
@@ -1569,12 +1601,21 @@ int mmc_start_init(struct mmc *mmc)
 	err = sd_send_op_cond(mmc);
 	if (err)
 	{
-		printf("MMC: ak mmc sd_send_op_cond Err!\n");
-		return err;
+		/* ACMD41 失败：可能不是 SD 卡（MMC 卡只认 CMD1），再试一次 CMD1。
+		 * 原厂代码在这里直接 return，把后面的 MMC 分支变成了死代码。
+		 */
+		printf("MMC: sd acmd41 failed(err=%d), try mmc cmd1\n", err);
+		err = mmc_send_op_cond(mmc);
+		if (err && err != IN_PROGRESS)
+		{
+			printf("Card did not respond to voltage select!\n");
+			return UNUSABLE_ERR;
+		}
 	}
 	else
 	{
-		debug("MMC: ak mmc sd_send_op_cond OK!\n");
+		printf("MMC: sd card ready, ocr=0x%x%s\n", mmc->ocr,
+			   mmc->high_capacity ? " (SDHC)" : "");
 	}
 
 	// printf("cdh:debug wait!\n");
@@ -1622,39 +1663,42 @@ int mmc_init(struct mmc *mmc)
 {
 	int err = IN_PROGRESS;
 	unsigned start = get_timer(0);
+	int attempt;
 
-	if (mmc->has_init)
+	/* 本板实测（手工 mmc rescan 可复现）：
+	 * 这张 SDHC 卡第一次初始化时 CMD8 完全不响应、ACMD41 的 busy 恒 0、
+	 * CMD2 超时；紧接着再完整跑一遍（等价 rmmod/insmod 后的 mmc rescan）
+	 * 就一切正常——CMD8 回 0x1aa、OCR=0xc0ff8000(ready+SDHC)、MBR 正常读出。
+	 * 原因是卡上电后需要一段较长的“唤醒”时间/时钟累积。
+	 * 所以这里失败后自动把整套初始化（含 power-cycle）重来，最多 3 次。
+	 */
+	for (attempt = 1; attempt <= 2; attempt++)
 	{
-		debug("%s: mmc->has_init:yes, return\n", __func__);
-		return 0;
-	}
-	else
-	{
-		debug("%s: mmc->has_init:no, start\n", __func__);
-	}
+		if (mmc->has_init)
+			return 0;
 
-	if (!mmc->init_in_progress)
-	{
-		debug("%s: mmc->init_in_progress=0, start init\n", __func__);
-		err = mmc_start_init(mmc);
-	}
-	else
-	{
-		debug("%s: mmc->init_in_progress=1\n", __func__);
-	}
+		if (!mmc->init_in_progress)
+			err = mmc_start_init(mmc);
+		else
+			err = IN_PROGRESS;
 
-	if (!err || err == IN_PROGRESS)
-	{
-		debug("%s: err<=0.start complete init\n", __func__);
-		err = mmc_complete_init(mmc);
-	}
-	else
-	{
-		debug("%s: err=1\n", __func__);
-	}
+		if (!err || err == IN_PROGRESS)
+			err = mmc_complete_init(mmc);
 
-	// printf("cdh:debug wait!\n");
-	// while(1);
+		if (!err)
+			break;
+
+		if (err == NO_CARD_ERR)
+			break;
+
+		printf("MMC: init failed(err=%d), retry %d/2\n", err, attempt);
+
+		mmc->has_init = 0;
+		mmc->init_in_progress = 0;
+		mmc->op_cond_pending = 0;
+		mmc->part_num = 0;
+		mdelay(200);
+	}
 
 	debug("%s: %d, time %lu\n", __func__, err, get_timer(start));
 	return err;

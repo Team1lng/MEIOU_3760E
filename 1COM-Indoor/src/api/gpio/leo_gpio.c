@@ -1,6 +1,9 @@
 #include "leo_gpio.h"
+#include "monitor_exit_trace.h"
 #include "gpio_api.h"
 #include "leo_pwm.h"
+#include <fcntl.h>
+#include <unistd.h>
 #include "stdio.h"
 #include "stdlib.h"
 #include "string.h"
@@ -232,20 +235,31 @@ void mechanical_key_detect(void)
 		/***** 将字符串转换为10进制的数值 *****/
 
 		// printf("==============>>%d\n\n\n",value);
-		FILE *fp = NULL;
-
-		if ((fp = popen("cat /sys/bus/iio/devices/iio:device0/in_voltage0_raw", "r")) == NULL)
+#if PERF_TRACE_VERBOSE
+		struct monitor_adc_timing *adc = monitor_exit_trace_adc_begin();
+#endif
+		/* Read sysfs directly: popen() spawns sh/cat on the UI task and
+		 * blocks for tens of milliseconds under memory/IO pressure. */
+		int fd = open("/sys/bus/iio/devices/iio:device0/in_voltage0_raw", O_RDONLY | O_CLOEXEC);
+#if PERF_TRACE_VERBOSE
+		if (adc) {
+			adc->opened = perf_trace_now();
+			adc->end = adc->opened; /* A failed open ends this ADC sample. */
+		}
+#endif
+		if (fd < 0)
 			return;
 
-		fseek(fp, 0, SEEK_SET);
 		memset(temp, 0, sizeof(temp));
-		if (fgets(temp, sizeof(temp), fp) > 0)
+		if (read(fd, temp, sizeof(temp) - 1) > 0)
 		{
-			temp[strlen(temp) - 1] = '\0';
+			temp[sizeof(temp) - 1] = '\0';
 			sscanf(temp, "%d", &value);
 			// printf("==================key value:%d \n", value);
 		}
-		pclose(fp);
+		MONITOR_EXIT_MARK(adc, parsed);
+		close(fd);
+		MONITOR_EXIT_MARK(adc, end);
 
 		extern void adc_key_event_push(unsigned long arg1, unsigned long arg2);
 

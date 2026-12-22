@@ -12,6 +12,9 @@
 #include "../lv_misc/lv_debug.h"
 #include "../lv_hal/lv_hal_tick.h"
 #include "lv_gc.h"
+#if defined(PERF_TRACE_VERBOSE) && PERF_TRACE_VERBOSE
+#include "../../../include/api/monitor_exit_trace.h"
+#endif
 
 /*********************
  *      DEFINES
@@ -80,6 +83,10 @@ LV_ATTRIBUTE_TASK_HANDLER uint32_t lv_task_handler(void)
 
     static uint32_t idle_period_start = 0;
     static uint32_t busy_time = 0;
+
+#if defined(PERF_TRACE_VERBOSE) && PERF_TRACE_VERBOSE && PERF_TRACE_EXIT_PHASE_USAGE
+    monitor_exit_handler_begin();
+#endif
 
     uint32_t handler_start = lv_tick_get();
 
@@ -197,6 +204,10 @@ LV_ATTRIBUTE_TASK_HANDLER uint32_t lv_task_handler(void)
     }
 
     already_running = false; /*Release the mutex*/
+
+#if defined(PERF_TRACE_VERBOSE) && PERF_TRACE_VERBOSE && PERF_TRACE_EXIT_PHASE_USAGE
+    monitor_exit_handler_end();
+#endif
 
     LV_LOG_TRACE("lv_task_handler ready");
     return time_till_next;
@@ -425,8 +436,21 @@ static bool lv_task_exec(lv_task_t *task)
     if (lv_task_time_remaining(task) == 0)
     {
         task->last_run = lv_tick_get();
-        if (task->task_cb)
+        if (task->task_cb) {
+#if defined(PERF_TRACE_VERBOSE) && PERF_TRACE_VERBOSE
+            monitor_touch_trace_task(task);
+#if PERF_TRACE_EXIT_PHASE_USAGE
+            monitor_exit_task_begin((uintptr_t)task->task_cb, task->period, (int)task->prio);
+#endif
+#endif
             task->task_cb(task);
+#if defined(PERF_TRACE_VERBOSE) && PERF_TRACE_VERBOSE
+#if PERF_TRACE_EXIT_PHASE_USAGE
+            monitor_exit_task_end();
+#endif
+            monitor_touch_trace_task(NULL);
+#endif
+        }
 
         /*Delete if it was a one shot lv_task*/
         if (task_deleted == false)

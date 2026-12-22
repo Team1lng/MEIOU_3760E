@@ -17,8 +17,10 @@
 
 #include "lv_png.h"
 #include "lodepng.h"
+#include "../../lv_drivers/monitor_button_draw_trace.h"
 #include <stdlib.h>
 #include <stdio.h>
+#include <string.h>
 
 /*********************
  *      DEFINES
@@ -36,6 +38,8 @@ static lv_res_t decoder_info(struct _lv_img_decoder *decoder, const void *src, l
 static lv_res_t decoder_open(lv_img_decoder_t *dec, lv_img_decoder_dsc_t *dsc);
 static void decoder_close(lv_img_decoder_t *dec, lv_img_decoder_dsc_t *dsc);
 static void convert_color_depth(uint8_t *img, uint32_t px_cnt);
+static uint32_t png_read_be32(const unsigned char *data);
+static bool png_pixel_bytes(uint32_t width, uint32_t height, uint32_t *bytes);
 
 /**********************
  *  STATIC VARIABLES
@@ -77,38 +81,66 @@ void lv_png_init(const unsigned char *rom_bin, unsigned int size)
  */
 static lv_res_t decoder_info(struct _lv_img_decoder *decoder, const void *src, lv_img_header_t *header)
 {
+#if PERF_TRACE_VERBOSE
+	struct monitor_header_query *query = monitor_header_png(decoder, src, header, decoder_info);
+#endif
 	(void)decoder; /*Unused*/
-	rom_bin_info *png_info = (rom_bin_info *)src;
+	if (src == NULL || header == NULL)
+		return LV_RES_INV;
+	const rom_bin_info *png_info = src;
+	uint32_t width;
+	uint32_t height;
 
 	if (png_info->type == 0)
 	{
-		if (png_info->offset > (png_bin_size - 16))
-		{
-			return LV_RES_INV; /*If didn't succeeded earlier then it's an error*/
-		}
-
-		uint32_t *src_addres = (uint32_t *)(png_bin_base + png_info->offset + 16);
-
-		header->always_zero = 0;
-		header->cf = LV_IMG_CF_RAW_ALPHA;
-
-		header->w = (lv_coord_t)((src_addres[0] & 0xff000000) >> 24) + ((src_addres[0] & 0x00ff0000) >> 8);
-		header->h = (lv_coord_t)((src_addres[1] & 0xff000000) >> 24) + ((src_addres[1] & 0x00ff0000) >> 8);
-
-		if ((header->w > 1024) || (header->h > 600))
+		/*Check the entire resource before reading the 33-byte PNG/IHDR header.
+		 * Subtract only after checking the offset, avoiding wraparound on short ROMs.*/
+		if (png_bin_base == NULL || png_info->offset > png_bin_size ||
+			png_info->size > png_bin_size - png_info->offset || png_info->size < 33)
 		{
 			return LV_RES_INV;
 		}
+		const unsigned char *png_data = png_bin_base + png_info->offset;
+		static const unsigned char signature[8] = {137, 80, 78, 71, 13, 10, 26, 10};
+		MONITOR_HEADER_PHASE(query, HEADER_SIGNATURE);
+		if (memcmp(png_data, signature, sizeof(signature)) != 0)
+			return LV_RES_INV;
+		MONITOR_HEADER_PHASE(query, HEADER_IHDR);
+		if (png_read_be32(png_data + 8) != 13 || memcmp(png_data + 12, "IHDR", 4) != 0)
+			return LV_RES_INV;
+
+		/*Read all 32 bits before assigning the 11-bit LVGL header fields.*/
+		width = png_read_be32(png_data + 16);
+		height = png_read_be32(png_data + 20);
+		MONITOR_HEADER_PHASE(query, HEADER_VALIDATE);
+		uint32_t bytes;
+		if (width > LV_HOR_RES_MAX || height > LV_VER_RES_MAX ||
+			width > 0x7FFU || height > 0x7FFU || !png_pixel_bytes(width, height, &bytes))
+			return LV_RES_INV;
 	}
 	else if (png_info->type == 1)
 	{
-		header->always_zero = 0;
-		header->cf = LV_IMG_CF_RAW;
-		header->w = png_info->size & 0xFFF;
-		header->h = (png_info->size >> 12) & 0xFFF;
-		// LV_LOG_WARN("decode raw data \n");
+		width = png_info->size & 0xFFFU;
+		height = (png_info->size >> 12) & 0xFFFU;
+		if (png_info->offset == 0 || png_info->size > 0xFFFFFFUL ||
+			width == 0 || height == 0 || width > 0x7FFU || height > 0x7FFU)
+			return LV_RES_INV;
 	}
+	else
+		return LV_RES_INV;
+
+	_lv_memset_00(header, sizeof(*header));
+	header->cf = png_info->type == 0 ? LV_IMG_CF_RAW_ALPHA : LV_IMG_CF_RAW;
+	header->w = width;
+	header->h = height;
+#if PERF_TRACE_VERBOSE
+	/* Only a validated ROM/RAW descriptor can supply resource metadata. */
+	struct monitor_image_scope *scope = monitor_button_image_scope_current();
+	if (scope && scope->timing && scope->cache_seen && scope->src == src && !scope->timing->has_resource)
+		monitor_button_image_resource(scope->timing, png_info->type, png_info->offset, png_info->size, width, height);
+#endif
 	//	printf("decode start %dx%d\n",header->w,header->h);
+	MONITOR_HEADER_PHASE(query, HEADER_RETURN);
 	return LV_RES_OK;
 #if 0	
      lv_img_src_t src_type = lv_img_src_get_type(src);          /*Get the source type*/
@@ -176,37 +208,66 @@ static lv_res_t decoder_info(struct _lv_img_decoder *decoder, const void *src, l
 static int png_decode_count = 0;
 static lv_res_t decoder_open(lv_img_decoder_t *decoder, lv_img_decoder_dsc_t *dsc)
 {
-	(void)decoder;	/*Unused*/
 	uint32_t error; /*For the return values of PNG decoder functions*/
 
 	if (dsc->img_data)
 	{
 		return LV_RES_OK;
 	}
-	rom_bin_info *png_info = (rom_bin_info *)dsc->src;
-	if (png_info->size < sizeof(rom_bin_info))
-	{
-		return LV_RES_INV; /*If didn't succeeded earlier then it's an error*/
-	}
+	dsc->cache_bytes = 0;
+	lv_img_header_t header;
+	if (decoder_info(decoder, dsc->src, &header) != LV_RES_OK ||
+		header.w != dsc->header.w || header.h != dsc->header.h || header.cf != dsc->header.cf)
+		return LV_RES_INV;
+	const rom_bin_info *png_info = dsc->src;
 
 	if (png_info->type == 0)
 	{
+		uint32_t bytes;
+		if (!png_pixel_bytes(header.w, header.h, &bytes) || bytes > (uint64_t)LV_IMG_CACHE_MAX_BYTES)
+			return LV_RES_INV;
 		const unsigned char *png_data = (png_bin_base + png_info->offset);
 		size_t png_data_size = png_info->size;
 
 		uint32_t png_width;
 		uint32_t png_height;
 		uint8_t *img_data = NULL;
+#if PERF_TRACE_VERBOSE
+		struct monitor_image_scope *scope = monitor_button_image_scope_current();
+		struct monitor_image_timing *trace = scope && scope->decoder == dsc ? scope->timing : NULL;
+		perf_trace_stamp started;
+		if (trace) started = perf_trace_now();
+#endif
 		error = lodepng_decode32(&img_data, &png_width, &png_height, png_data, png_data_size);
-		if (error)
+#if PERF_TRACE_VERBOSE
+		if (trace) {
+			monitor_trace_add_duration(&trace->decode, started, perf_trace_now());
+			trace->decode_n++;
+		}
+#endif
+		if (error || img_data == NULL || png_width != header.w || png_height != header.h)
 		{
-			printf("error %u: %s\n", error, lodepng_error_text(error));
+			/*lodepng can return an allocated partial output on failure.*/
+			free(img_data);
+			if (error)
+				printf("error %u: %s\n", error, lodepng_error_text(error));
 			return LV_RES_INV;
 		}
 		//	printf("%s:%d decode ing. %dx%d \n",__func__,__LINE__,png_width,png_height);
 		/*Convert the image to the system's color depth*/
+#if PERF_TRACE_VERBOSE
+		if (trace) started = perf_trace_now();
+#endif
 		convert_color_depth(img_data, png_width * png_height);
+#if PERF_TRACE_VERBOSE
+		if (trace) {
+			monitor_trace_add_duration(&trace->convert, started, perf_trace_now());
+			trace->convert_n++;
+		}
+#endif
 		dsc->img_data = img_data;
+		/*Conversion shrinks the used pixel format in place, not the allocation.*/
+		dsc->cache_bytes = bytes;
 	}
 	else if (png_info->type == 1)
 	{
@@ -282,19 +343,31 @@ static lv_res_t decoder_open(lv_img_decoder_t *decoder, lv_img_decoder_dsc_t *ds
  */
 static void decoder_close(lv_img_decoder_t *decoder, lv_img_decoder_dsc_t *dsc)
 {
-	rom_bin_info *png_info = (rom_bin_info *)dsc->src;
-
-	png_decode_count--;
-	// printf("close decode png :%d  type:%d\n", png_decode_count, png_info->type);
 	(void)decoder; /*Unused*/
 	if (dsc->img_data)
 	{
-		if (png_info->type == 0)
+		if (dsc->cache_bytes != 0)
 		{
 			free((uint8_t *)dsc->img_data);
 		}
 		dsc->img_data = NULL;
+		png_decode_count--;
 	}
+	dsc->cache_bytes = 0;
+}
+
+static uint32_t png_read_be32(const unsigned char *data)
+{
+	return ((uint32_t)data[0] << 24) | ((uint32_t)data[1] << 16) |
+		((uint32_t)data[2] << 8) | data[3];
+}
+
+static bool png_pixel_bytes(uint32_t width, uint32_t height, uint32_t *bytes)
+{
+	if (width == 0 || height == 0 || width > UINT32_MAX / 4U / height)
+		return false;
+	*bytes = width * height * 4U;
+	return true;
 }
 
 /**

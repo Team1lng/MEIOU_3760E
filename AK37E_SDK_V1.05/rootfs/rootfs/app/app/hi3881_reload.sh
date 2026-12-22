@@ -1,5 +1,15 @@
 #! /bin/sh
 
+# APP-only updates can run with an older USR partition.
+if [ -f /usr/modules/rtl8188ftv.ko ] || [ -d /sys/module/rtl8188ftv ]; then
+    if [ -x /app/app/rtl8188.sh ]; then
+        /app/app/rtl8188.sh recover &
+    else
+        /usr/sbin/wifi_driver.sh recover &
+    fi
+    exit 0
+fi
+
 driver_reload(){
     killall wpa_supplicant
     ps | pgrep -f 'udhcpc.*wlan0.*' | xargs kill    # 清除所有udhcpc wlan0 相关线程, 由于该项目有多网卡, 所以需要精确定位wlan0

@@ -276,6 +276,7 @@ int print_buffer(ulong addr, const void *data, uint width, uint count,
 
 /* common/main.c */
 void	main_loop	(void);
+void	main_loop_with_autoboot(int autoboot);
 int run_command(const char *cmd, int flag);
 
 /**

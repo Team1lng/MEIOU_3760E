@@ -1,4 +1,7 @@
+#include "system_time.h"
+#include "monitor_exit_trace.h"
 #include "layout_define.h"
+#include "ak_drv_wdt.h"
 #include "../api/queue/queue.h"
 #include "ak_thread.h"
 #include "user_data.h"
@@ -14,8 +17,8 @@ typedef enum
 	OS_EVENT_TYPE_NONE,
 	OS_EVENT_TYPE_RECORD,
 	/*
-	 * arg1:sd状态类型,:1.拔插 2.格式化，3.sdcar内存状态
-	 * arg2:arg1= 1,arg2= 0 :正在扫描，1:扫描完成
+	 * arg1: 0 拔卡，1 插卡，2 格式化，3 SD 卡内存状态
+	 * arg1=1, arg2=1: capacity and all media counts are ready.
 	 *	   arg1=2,arg2=1:开始格式化，2:格式化完成。3:格式出错
 	 *	   arg1=3,arg2=1:内存正常，2，内存已满
 	 */
@@ -563,6 +566,26 @@ static lv_event_info *lv_os_event_queue_node_new(void)
 		node = (lv_event_info *)queue_delete_next(&lv_os_event_queue_free);
 	}
 	ak_thread_mutex_unlock(&lv_os_event_queue_free_mutex);
+	if (!node && monitor_shutdown_busy()) {
+		/* A held media event must not let repeated motion/status notifications
+		 * consume the slot needed by a later hangup. Never reclaim callbacks,
+		 * SD/record completion, or already accepted call/Tuya control events. */
+		ak_thread_mutex_lock(&lv_os_event_queue_head_mutex);
+		for (queue_s *entry = lv_os_event_queue_head.next;
+				entry != &lv_os_event_queue_head; entry = entry->next) {
+			lv_event_info *queued = (lv_event_info *)entry;
+			if (queued->msg.type == OS_EVENT_TYPE_MOTION_DETECT ||
+					queued->msg.type == OS_EVENT_TYPE_OUTDOOR_STATUS ||
+					queued->msg.type == OS_EVENT_TYPE_WEATHER_STATUS) {
+				queue_delete(entry);
+				node = queued;
+				break;
+			}
+		}
+		ak_thread_mutex_unlock(&lv_os_event_queue_head_mutex);
+	}
+	if (node)
+		memset(&node->msg, 0, sizeof(node->msg));
 	return node;
 }
 
@@ -596,6 +619,9 @@ static void lv_os_event_handle(const event_msg *msg)
 		}
 		break;
 	case OS_EVENT_TYPE_SD:
+		/* Discard a queued completion if a different card is already mounted. */
+		if (msg->arg1 == 1 && msg->arg3 != sdcard_insert_start_ms())
+			break;
 		if (sd_event_callback != NULL)
 		{
 			sd_event_callback(msg->arg1, msg->arg2);
@@ -721,22 +747,43 @@ static void lv_os_event_handle(const event_msg *msg)
 
 static void lv_os_event_task(struct _lv_task_t *task_t)
 {
+	monitor_shutdown_poll();
+	/* Retire a stale prompt while probing the next card. Only the completed
+	 * hotplug event may show the insertion prompt and refresh counts. */
+	if (sdcard_insert_msg_box && sdcard_is_scanning() && !format_sd_card_status())
+		lv_obj_del_reload(&sdcard_insert_msg_box);
 	lv_event_info *node = NULL;
 	ak_thread_mutex_lock(&lv_os_event_queue_head_mutex);
 	if (queue_empty(&lv_os_event_queue_head) == 0)
 	{
-		node = (lv_event_info *)queue_delete_next(&lv_os_event_queue_head);
+		lv_event_info *first = (lv_event_info *)lv_os_event_queue_head.next;
+		/* Preserve event order, including live-start/live-stop pairs. LVGL and
+		 * its input timers continue while a media event waits at the head. */
+		bool media_event = first->msg.type == OS_EVENT_TYPE_OUTDOOR_CALL ||
+			first->msg.type == OS_EVENT_TYPE_TUYA ||
+			first->msg.type == OS_EVENT_TYPE_MOTION_DETECT ||
+			first->msg.type == OS_EVENT_TYPE_INTERPHONE ||
+			first->msg.type == OS_EVENT_TYPE_INDOOR_CMD ||
+			first->msg.type == OS_EVENT_TYPE_ALARM ||
+			first->msg.type == OS_EVENT_TYPE_MECHANICAL_KEY ||
+			first->msg.type == OS_EVENT_TYPE_MONITOR_BUSY;
+		if (!media_event || !monitor_shutdown_busy())
+			node = (lv_event_info *)queue_delete_next(&lv_os_event_queue_head);
 	}
 	ak_thread_mutex_unlock(&lv_os_event_queue_head_mutex);
 	if (node != NULL)
 	{
 		event_msg msg = node->msg;
 		lv_os_event_queue_node_del(node);
+#if PERF_TRACE_EXIT_PHASE_USAGE
+		monitor_exit_task_event((int)msg.type, msg.arg1);
+#endif
 		lv_os_event_handle(&msg);
 	}
 
 	extern bool standby_timer_check();
 	standby_timer_check();
+	standby_status_refresh_after_flip();
 }
 
 static void lv_os_event_task_init(void)
@@ -753,6 +800,9 @@ static void lv_os_event_task_init(void)
 
 	lv_os_event_ptask = lv_task_create(lv_os_event_task, 30, LV_TASK_PRIO_HIGHEST, NULL);
 	lv_task_ready(lv_os_event_ptask);
+#if PERF_TRACE_EXIT_PHASE_USAGE
+	monitor_exit_task_register((uintptr_t)lv_os_event_task, "lv_os_event");
+#endif
 }
 
 static void layout_init(void)
@@ -873,11 +923,11 @@ bool tuya_uuid_file_read(void)
 // 	back_logo_task_t = lv_task_create(back_logo_task, 3000, LV_TASK_PRIO_HIGH, NULL);
 // }
 
+#if !MEIOU_DISABLE_WATCHDOG
 // 喂狗任务：运行在 LVGL 任务链上，即 UI 线程（main.c 的 lv_task_handler 里）
 // 参照 LASKO-Indoor / bk_stech_indoor 的 layout_define.c
 static void feed_watchdog_task(lv_task_t *t)
 {
-	extern void watch_dog_feed(void);
 	watch_dog_feed();
 }
 
@@ -893,11 +943,14 @@ static void watchdog_ui_task_start(void)
 	}
 	started = true;
 
-	extern void watchdog_open(void);
 	watchdog_open();
 	Debug("start feed_watchdog_task\n\r");
+#if PERF_TRACE_EXIT_PHASE_USAGE
+	monitor_exit_task_register((uintptr_t)feed_watchdog_task, "feed_watchdog");
+#endif
 	lv_task_ready(lv_task_create(feed_watchdog_task, 1000, LV_TASK_PRIO_HIGHEST, NULL));
 }
+#endif
 
 void leo_api_init(void)
 {
@@ -1017,7 +1070,9 @@ void leo_api_init(void)
 		if (tuya_uuid_etc_exist_check() == false && tuya_key_xls_exist_check() == true)
 		{
 			Debug("============================%d\n\r", __LINE__);
+#if !MEIOU_DISABLE_WATCHDOG
 			watchdog_ui_task_start();
+#endif
 			goto_layout(pLAYOUT(tuya_register));
 			return;
 		}
@@ -1034,8 +1089,9 @@ void leo_api_init(void)
 	// goto_logo_display();
 	// extern void SD_card_space_clear(void);
 	// SD_card_space_clear();
-	// 看门狗：在 UI 线程打开并由 LVGL 任务喂狗
+#if !MEIOU_DISABLE_WATCHDOG
 	watchdog_ui_task_start();
+#endif
 	monitor_channel_set(MON_CH_NONE);
 	goto_layout(pLAYOUT(standby));
 }
@@ -1094,6 +1150,8 @@ bool sdcard_status_change_push(char arg1, char arg2)
 	node->msg.type = OS_EVENT_TYPE_SD;
 	node->msg.arg1 = arg1;
 	node->msg.arg2 = arg2;
+	if (arg1 == 1)
+		node->msg.arg3 = sdcard_insert_start_ms();
 
 	ak_thread_mutex_lock(&lv_os_event_queue_head_mutex);
 	queue_insert((queue_s *)node, &lv_os_event_queue_head);
@@ -1103,15 +1161,39 @@ bool sdcard_status_change_push(char arg1, char arg2)
 
 lv_obj_t *sdcard_insert_msg_box = NULL;
 static lv_obj_t *sdcard_format_t = NULL;
-static void sdcard_insert_msg_btn_up(lv_obj_t *obj)
+/* Keep the last shown insertion across dismissal and page changes. */
+static uint32_t sd_prompt_shown;
+static lv_obj_t *sd_confirm_pressed;
+
+static void sdcard_dialog_event(lv_obj_t *obj, lv_event_t event)
 {
-	char *str = lv_label_get_text((lv_obj_t *)sdcard_insert_msg_box->user_data);
-	if (sdcard_insert_msg_box != NULL)
+	if (event == LV_EVENT_DELETE && obj == sdcard_insert_msg_box)
 	{
-		lv_obj_del(sdcard_insert_msg_box);
+		sd_confirm_pressed = NULL;
 		sdcard_insert_msg_box = NULL;
 	}
-	if (str != NULL && memcmp(str, text_str(STR_PLEASE_FORMAT_SD), strlen(text_str(STR_PLEASE_FORMAT_SD))) == 0)
+}
+
+static bool sdcard_format_prompt_visible(void)
+{
+	if (!sdcard_insert_msg_box) return false;
+	const char *str = lv_label_get_text((lv_obj_t *)sdcard_insert_msg_box->user_data);
+	return str && strcmp(str, text_str(STR_PLEASE_FORMAT_SD)) == 0;
+}
+
+static void sdcard_insert_msg_btn_down(lv_obj_t *obj)
+{
+	sd_confirm_pressed = obj;
+}
+
+static void sdcard_insert_msg_btn_up(lv_obj_t *obj)
+{
+	/* A press on the insertion prompt cannot confirm a later format prompt. */
+	if (!sdcard_insert_msg_box || sd_confirm_pressed != obj) return;
+	sd_confirm_pressed = NULL;
+	bool format = sdcard_format_prompt_visible();
+	lv_obj_del_reload(&sdcard_insert_msg_box);
+	if (format && is_sdcard_insert() && !sdcard_is_scanning() && !media_record_local_ready())
 	{
 		start_format_sd_card(3);
 	}
@@ -1121,6 +1203,8 @@ lv_obj_t *sdcard_insert_msgbox_create(char *str)
 {
 
 	lv_obj_t *window_cont = lv_cont_create(lv_scr_act(), NULL);
+	lv_obj_set_event_cb(window_cont, sdcard_dialog_event);
+	lv_obj_set_click(window_cont, true);
 
 	lv_obj_set_style_local_bg_opa(window_cont, LV_CONT_PART_MAIN, LV_STATE_DEFAULT, LV_OPA_TRANSP);
 	lv_obj_set_pos(window_cont, 0, 0);
@@ -1156,6 +1240,7 @@ lv_obj_t *sdcard_insert_msgbox_create(char *str)
 	static rom_bin_info info2 = rom_bin_info_get(ROM_RES_SETTING_COMFIRM_PNG);
 
 	static btn_data btn_data1 = {0};
+	btn_data1.OPS_DOWN = sdcard_insert_msg_btn_down;
 	btn_data1.OPS_UP = sdcard_insert_msg_btn_up;
 	lv_obj_set_style_local_pattern_image(window_ok_btn, LV_OBJ_PART_MAIN, LV_STATE_DEFAULT, &info2);
 	// lv_obj_set_style_local_pattern_image(window_ok_btn,LV_OBJ_PART_MAIN,LV_STATE_FOCUSED,&info2);
@@ -1172,6 +1257,17 @@ lv_obj_t *sdcard_insert_msgbox_create(char *str)
 	return window_cont;
 }
 
+static void sdcard_show_insert(uint32_t started)
+{
+	extern unsigned long long os_get_ms(void);
+	lv_obj_del_reload(&sdcard_insert_msg_box);
+	sdcard_insert_msg_box = sdcard_insert_msgbox_create(text_str(STR_INSET_SD_SUCCEE));
+	sd_prompt_shown = started;
+	if (started)
+		printf("[SD] popup_create=%u ms scanning=%d\n",
+			(unsigned)((uint32_t)os_get_ms() - started), sdcard_is_scanning());
+}
+
 void setting_sdcard_callback(unsigned long arg1, unsigned long arg2)
 {
 	extern bool backlight_status_get(void);
@@ -1182,43 +1278,29 @@ void setting_sdcard_callback(unsigned long arg1, unsigned long arg2)
 	{
 	case 0:
 	case 1:
-		if (arg1 != 0 && arg2 == 0)
-		{
-			if (sdcard_format_t == NULL)
-			{
-				sdcard_format_t = msg_window_create(text_str(STR_SD_SCAN), true);
-			}
-			break;
-		}
-		else if (arg1 != 0)
-		{
-			if (sdcard_format_t)
-			{
-				lv_obj_del_reload(&(sdcard_format_t)); /* !!! 一定要删除loading 弹窗的父对象 */
-			}
-		}
-
-		if (format_sd_card_status())
-		{
+		/* Ignore queued notifications superseded by a later card change. */
+		if (format_sd_card_status() ||
+		    (arg1 ? (!arg2 || !media_record_local_ready()) : is_sdcard_insert()))
 			return;
-		}
 
+		uint32_t started = sdcard_insert_start_ms();
+		if (arg1 && started && started == sd_prompt_shown)
+			return;
 		if (current_layout_get() == &layout_file_list)
-		{
 			goto_layout(pLAYOUT(file_list));
-		}
-
-		if (sdcard_insert_msg_box == NULL)
-		{
-			sdcard_insert_msg_box = sdcard_insert_msgbox_create((bool)arg1 ? text_str(STR_INSET_SD_SUCCEE) : text_str(STR_NO_SD_CARD));
-		}
+		if (arg1)
+			sdcard_show_insert(started);
 		else
 		{
-			lv_label_set_text((lv_obj_t *)sdcard_insert_msg_box->user_data, (bool)arg1 ? text_str(STR_INSET_SD_SUCCEE) : text_str(STR_NO_SD_CARD));
-			lv_obj_align(sdcard_insert_msg_box->user_data, ((lv_obj_t *)sdcard_insert_msg_box->user_data)->user_data, LV_ALIGN_CENTER, 0, -30);
+			sd_prompt_shown = 0;
+			lv_obj_del_reload(&sdcard_insert_msg_box);
+			sdcard_insert_msg_box = sdcard_insert_msgbox_create(text_str(STR_NO_SD_CARD));
 		}
 		break;
 	case 2:
+		if (arg2 == 3 && !sdcard_format_t &&
+		    (!is_sdcard_insert() || sdcard_is_scanning() || media_record_local_ready()))
+			return;
 		if (arg2 == 1)
 		{
 			Debug("SDCARD START FORMATING.......\n\n");
@@ -1247,16 +1329,16 @@ void setting_sdcard_callback(unsigned long arg1, unsigned long arg2)
 		}
 		else if (arg2 == 3)
 		{
-			if (sdcard_insert_msg_box == NULL)
+			if (sdcard_format_t)
+				lv_obj_del_reload(&sdcard_format_t);
+			/* Keep repeated error events idempotent and give a late failure
+			 * its own button, even if an insertion prompt is still open. */
+			sd_prompt_shown = 0;
+			if (!sdcard_format_prompt_visible())
 			{
+				lv_obj_del_reload(&sdcard_insert_msg_box);
 				sdcard_insert_msg_box = sdcard_insert_msgbox_create(text_str(STR_PLEASE_FORMAT_SD));
 			}
-			else
-			{
-				lv_label_set_text((lv_obj_t *)sdcard_insert_msg_box->user_data, text_str(STR_PLEASE_FORMAT_SD));
-				lv_obj_align(sdcard_insert_msg_box->user_data, ((lv_obj_t *)sdcard_insert_msg_box->user_data)->user_data, LV_ALIGN_CENTER, 0, -30);
-			}
-			// #endif
 		}
 		break;
 	default:
@@ -1427,6 +1509,20 @@ void motion_detect_event_register(event_pro_callback handle)
 
 bool motion_detect_event_push(char arg1, char arg2)
 {
+	if (monitor_shutdown_busy()) {
+		ak_thread_mutex_lock(&lv_os_event_queue_head_mutex);
+		for (queue_s *entry = lv_os_event_queue_head.next;
+				entry != &lv_os_event_queue_head; entry = entry->next) {
+			lv_event_info *queued = (lv_event_info *)entry;
+			if (queued->msg.type == OS_EVENT_TYPE_MOTION_DETECT &&
+					queued->msg.arg1 == (unsigned long)arg1) {
+				queued->msg.arg2 = arg2;
+				ak_thread_mutex_unlock(&lv_os_event_queue_head_mutex);
+				return true;
+			}
+		}
+		ak_thread_mutex_unlock(&lv_os_event_queue_head_mutex);
+	}
 	lv_event_info *node = lv_os_event_queue_node_new();
 	if (node == NULL)
 	{
@@ -1991,9 +2087,16 @@ void door_icon_display(int door_id, lv_obj_t *parent, int *icon_offset, unsigned
 	}
 }
 
+#define DEV_INFO_STATUS_ID 100
+
 void dev_info_status_callback(unsigned long arg1, unsigned long arg2)
 {
-
+#if PERF_TRACE_VERBOSE
+	/* Only the first display after a monitored exit belongs to this visit. */
+	bool trace_icons = monitor_exit_widgets_pending();
+	perf_trace_stamp icons[6];
+	if (trace_icons) icons[0] = perf_trace_now();
+#endif
 	// Debug("====dev_info_status_callback=======>>>>arg1:%lu	arg2:%lu\n\n",arg1,arg2);
 
 	extern bool backlight_status_get(void);
@@ -2001,13 +2104,15 @@ void dev_info_status_callback(unsigned long arg1, unsigned long arg2)
 		return;
 
 	lv_obj_t *info_bar = NULL;
-	if ((info_bar = lv_obj_get_child_form_id(lv_scr_act(), 100)) == NULL)
+	if ((info_bar = lv_obj_get_child_form_id(lv_scr_act(), DEV_INFO_STATUS_ID)) == NULL)
 	{
 		info_bar = lv_cont_create(lv_scr_act(), NULL);
 
 		set_location(info_bar, 512, 0, 512, 100);
 
-		lv_obj_set_id(info_bar, 100);
+		lv_obj_set_id(info_bar, DEV_INFO_STATUS_ID);
+		if (current_layout_get() == pLAYOUT(standby))
+			lv_obj_move_background(info_bar);
 
 		if (!arg1)
 		{
@@ -2029,38 +2134,145 @@ void dev_info_status_callback(unsigned long arg1, unsigned long arg2)
 	}
 
 	int icon_offset = 0;
+#if PERF_TRACE_VERBOSE
+	if (trace_icons) icons[1] = perf_trace_now();
+#endif
 	wifi_icon_display(info_bar, &icon_offset, arg1, arg2);
+#if PERF_TRACE_VERBOSE
+	if (trace_icons) icons[2] = perf_trace_now();
+#endif
 	tuya_icon_display(info_bar, &icon_offset, arg1, arg2);
+#if PERF_TRACE_VERBOSE
+	if (trace_icons) icons[3] = perf_trace_now();
+#endif
 	door_icon_display(1, info_bar, &icon_offset, arg1, arg2);
+#if PERF_TRACE_VERBOSE
+	if (trace_icons) icons[4] = perf_trace_now();
+#endif
 	door_icon_display(0, info_bar, &icon_offset, arg1, arg2);
+#if PERF_TRACE_VERBOSE
+	if (trace_icons) {
+		icons[5] = perf_trace_now();
+		const char *names[] = {"bar", "wifi", "tuya", "door2", "door1"};
+		monitor_exit_group("standby icons", names, icons, 5);
+	}
+#endif
+}
+void dev_info_status_hide(void)
+{
+	lv_obj_t *info_bar = lv_obj_get_child_form_id(lv_scr_act(), DEV_INFO_STATUS_ID);
+	if (info_bar)
+		lv_obj_set_hidden(info_bar, true);
+}
+
+static const layout *media_wait_layout;
+static lv_task_t *media_wait_task;
+static MONITOR_CH media_wait_channel;
+static MONITOR_ENTER_WAY media_wait_enter_way;
+
+bool layout_media_waiting(void)
+{
+	return media_wait_layout != NULL;
+}
+
+static bool layout_uses_audio(const layout *target)
+{
+	return target == pLAYOUT(monitor) || target == pLAYOUT(cctv) ||
+		target == pLAYOUT(call) || target == pLAYOUT(interphone);
+}
+
+static bool layout_uses_media(const layout *target)
+{
+	return layout_uses_audio(target) ||
+		target == pLAYOUT(file_list) || target == pLAYOUT(video) ||
+		target == pLAYOUT(photo) || target == pLAYOUT(setting_ipc) ||
+		target == pLAYOUT(media_photo) || target == pLAYOUT(media_music);
+}
+
+static void media_layout_wait_task(lv_task_t *task)
+{
+	if (monitor_shutdown_busy())
+		return;
+	const layout *target = media_wait_layout;
+	MONITOR_CH channel = media_wait_channel;
+	MONITOR_ENTER_WAY enter_way = media_wait_enter_way;
+	media_wait_layout = NULL;
+	media_wait_task = NULL;
+	lv_task_del(task);
+	bool monitoring = target == pLAYOUT(monitor) || target == pLAYOUT(cctv);
+	monitor_channel_set(monitoring ? channel : MON_CH_NONE);
+	monitor_enter_way_set(monitoring ? enter_way : MONITOR_ENTER_NONE);
+	if (target && goto_layout(target) && layout_uses_audio(target))
+		monitor_shutdown_resume_audio();
+	else
+		monitor_shutdown_cancel_audio();
+}
+
+static bool media_layout_defer(const layout *target, MONITOR_CH channel, MONITOR_ENTER_WAY way)
+{
+	media_wait_layout = target;
+	media_wait_channel = channel;
+	media_wait_enter_way = way;
+	if (!layout_uses_audio(target))
+		monitor_shutdown_cancel_audio();
+	if (!media_wait_task)
+		media_wait_task = lv_task_create(media_layout_wait_task, 30, LV_TASK_PRIO_HIGH, NULL);
+	if (!media_wait_task) {
+		media_wait_layout = NULL;
+		monitor_shutdown_cancel_audio();
+		return false;
+	}
+	return true;
 }
 
 bool goto_layout(const layout *layout)
 {
-	// extern unsigned long long os_get_ms(void);
-	// unsigned long long x = os_get_ms();
+	extern unsigned long long os_get_ms(void);
+	extern void disp_mark_layout_switched(unsigned long long enter_done_ms);
+	unsigned long long _gt0 = os_get_ms(), _gt1, _g_clear, _g_quit = 0, _g_clean, _g_enter;
 
 	if ((layout == NULL) || (layout->enter == NULL))
 	{
 		return false;
 	}
-
-	if (sdcard_insert_msg_box != NULL)
-	{
-		lv_obj_del(sdcard_insert_msg_box);
-		sdcard_insert_msg_box = NULL;
+	if (monitor_shutdown_busy() && layout_uses_media(layout)) {
+		return media_layout_defer(layout, monitor_channel_get(), monitor_enter_way_get());
 	}
+	if (media_wait_task) {
+		lv_task_del(media_wait_task);
+		media_wait_task = NULL;
+		media_wait_layout = NULL;
+		monitor_shutdown_cancel_audio();
+	}
+	MONITOR_CH requested_channel = monitor_channel_get();
+	MONITOR_ENTER_WAY requested_enter_way = monitor_enter_way_get();
 
+	lv_obj_del_reload(&sdcard_insert_msg_box);
+
+#if PERF_TRACE_VERBOSE
+	/* Stop the old measurement before clearing any pending GUI pixels. */
+	if (cur_layout == pLAYOUT(standby))
+		monitor_exit_report_cancel();
+#endif
+	/* A pending display refresh can still read the Home pixels until LVGL
+	 * replaces them. Standby clears its own buffer for photo/black mode. */
+	const bool home_to_standby = cur_layout == pLAYOUT(home) && layout == pLAYOUT(standby);
 	extern void gui_raw_clear(void);
-	gui_raw_clear();
+	if (!home_to_standby)
+		gui_raw_clear();
+	_gt1 = os_get_ms();
+	_g_clear = _gt1 - _gt0;
 
 	if ((cur_layout != NULL) && (cur_layout->quit != NULL))
 	{
-		// printf("%s ==============================>>>%d   %lld\n\r",__func__,__LINE__,os_get_ms() - x);
-		// x = os_get_ms();
 		cur_layout->quit((void *)layout);
-		// printf("%s ==============================>>>%d   %lld\n\r",__func__,__LINE__,os_get_ms() - x);
-		// x = os_get_ms();
+		_g_quit = os_get_ms() - _gt1;
+		_gt1 = os_get_ms();
+	}
+	/* The old page's quit can start shutdown during this very transition. */
+	if (monitor_shutdown_busy() && layout_uses_media(layout)) {
+		media_layout_defer(layout, requested_channel, requested_enter_way);
+		layout = pLAYOUT(standby);
 	}
 
 	lv_obj_clean(lv_scr_act());
@@ -2073,17 +2285,42 @@ bool goto_layout(const layout *layout)
 	lv_area_t area = {0, 0, LV_HOR_RES_MAX, LV_VER_RES_MAX};
 	gui_draw_area_set(&area, 1);
 
+#if PERF_TRACE_VERBOSE
+	monitor_exit_trace_layout(layout == pLAYOUT(monitor) && requested_enter_way == MONITOR_ENTER_MANUAL,
+		cur_layout == pLAYOUT(monitor) && layout == pLAYOUT(standby));
+#endif
 	if (cur_layout != layout)
 		prev_layout = cur_layout;
 
 	cur_layout = layout;
-	// system("echo 3 > /proc/sys/vm/drop_caches");
-	// system("sync");
-	// printf("%s ==============================>>>%d   %lld\n\r",__func__,__LINE__,os_get_ms() - x);
-	// x = os_get_ms();
-	layout->enter();
-	// printf("%s ==============================>>>%d   %lld\n\r",__func__,__LINE__,os_get_ms() - x);
-	// x = os_get_ms();
+	_g_clean = os_get_ms() - _gt1;
+	_gt1 = os_get_ms();
+#if PERF_TRACE_VERBOSE
+	if (monitor_exit_trace_pending()) {
+		perf_trace_stamp call = perf_trace_now();
+		monitor_exit_enter_mark(STANDBY_CALL, call);
+#if PERF_TRACE_EXIT_USAGE
+		monitor_exit_usage_mark(MON_EXIT_ENTER_CALL, call);
+#endif
+	}
+#endif
+	if (home_to_standby)
+		standby_enter_from_home();
+	else
+		layout->enter();
+#if PERF_TRACE_VERBOSE
+	if (monitor_exit_trace_pending())
+		monitor_exit_enter_mark(STANDBY_RETURN, perf_trace_now());
+#endif
+	unsigned long long _gt_end = os_get_ms();
+	_g_enter = _gt_end - _gt1;
+	disp_mark_layout_switched(_gt_end);
+#if PERF_TRACE_VERBOSE
+	printf("[PERF] goto_layout total %llu ms (clear_gui %llu, quit %llu, clean_obj %llu, enter %llu)\n",
+	       _gt_end - _gt0, _g_clear, _g_quit, _g_clean, _g_enter);
+#else
+	(void)_g_clear; (void)_g_quit; (void)_g_clean; (void)_g_enter;
+#endif
 
 	return true;
 }
@@ -2122,6 +2359,10 @@ static void btn_event_handler(lv_obj_t *obj, lv_event_t event)
 	// Debug("obj:%p,event:%d\n", obj, event);
 	if (event == LV_EVENT_PRESSED)
 	{
+#if PERF_TRACE_VERBOSE
+		monitor_touch_trace_button_phase(obj, MONITOR_TOUCH_BUTTON_HANDLER, true);
+		monitor_touch_trace_button_phase(obj, MONITOR_TOUCH_BUTTON_TONE, true);
+#endif
 		extern bool is_monitor_talked(void);
 		extern bool get_outdoor_talk_state(MONITOR_CH ch);
 		if ((get_outdoor_talk_state(MON_CH_DOOR_1) || get_outdoor_talk_state(MON_CH_DOOR_2)) && current_layout_get() == &layout_standby) // 正在视频对讲其他机子无法操作
@@ -2141,13 +2382,25 @@ static void btn_event_handler(lv_obj_t *obj, lv_event_t event)
 			}
 		}
 
+#if PERF_TRACE_VERBOSE
+		monitor_touch_trace_button_phase(obj, MONITOR_TOUCH_BUTTON_TONE, false);
+		monitor_touch_trace_button_phase(obj, MONITOR_TOUCH_BUTTON_OPS_DOWN, true);
+#endif
 		if (btn_ev->OPS_DOWN != NULL)
 		{
 			btn_ev->OPS_DOWN(obj);
 		}
 
+#if PERF_TRACE_VERBOSE
+		monitor_touch_trace_button_phase(obj, MONITOR_TOUCH_BUTTON_OPS_DOWN, false);
+		monitor_touch_trace_button_phase(obj, MONITOR_TOUCH_BUTTON_STANDBY_TIMER, true);
+#endif
 		extern bool standby_timer_reset(void);
 		standby_timer_reset();
+#if PERF_TRACE_VERBOSE
+		monitor_touch_trace_button_phase(obj, MONITOR_TOUCH_BUTTON_STANDBY_TIMER, false);
+		monitor_touch_trace_button_phase(obj, MONITOR_TOUCH_BUTTON_HANDLER, false);
+#endif
 	}
 	else if ((event == LV_EVENT_RELEASED) && (btn_ev->OPS_UP != NULL))
 	{
@@ -2320,16 +2573,12 @@ void get_network_time(void)
 	bool ret = tuya_net_time_sync(&local_time);
 	if (ret == true)
 	{
-		char date_param[32] = {0};
-		sprintf(date_param, "date -s \"%04d-%02d-%02d %02d:%02d:%02d\"",
-				local_time.tm_year,
-				local_time.tm_mon,
-				local_time.tm_mday,
-				local_time.tm_hour,
-				local_time.tm_min,
-				local_time.tm_sec);
-		system(date_param);
-		system("hwclock -w");
+		if (system_time_set_local(&local_time) < 0)
+		{
+			perror("set network time");
+			return;
+		}
+		if (system_time_write_rtc() < 0) perror("write RTC");
 
 		extern bool standby_timer_reset(void);
 		standby_timer_reset();
@@ -2426,7 +2675,16 @@ void send_monitor_talk_cmd(bool talk_en)
 	data.device = DEVICE_ALL;
 	network_send_cmd_data(&data);
 }
+#if PERF_TRACE_VERBOSE
 void send_monitor_hang_cmd(void)
+{
+	send_monitor_hang_cmd_traced(NULL);
+}
+
+void send_monitor_hang_cmd_traced(struct monitor_hang_timing *trace)
+#else
+void send_monitor_hang_cmd(void)
+#endif
 {
 	static MONITOR_CH ch = MON_CH_NONE;
 	ch = monitor_channel_get();
@@ -2436,7 +2694,11 @@ void send_monitor_hang_cmd(void)
 	data.arg2 = user_data_get()->other.family_id; //
 	data.device = DEVICE_ALL /* ch == MON_CH_DOOR_1 ? DEVICE_OUTDOOR_1 : DEVICE_OUTDOOR_2 */;
 	// Debug("===========================>>data.device:%d\n", data.device);
+#if PERF_TRACE_VERBOSE
+	network_send_cmd_data_traced(&data, trace);
+#else
 	network_send_cmd_data(&data);
+#endif
 }
 
 void lv_obj_del_reload(lv_obj_t **obj)

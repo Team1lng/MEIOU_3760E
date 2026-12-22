@@ -46,11 +46,14 @@ static disk_partition_t cur_part_info;
 
 static int disk_read(__u32 block, __u32 nr_blocks, void *buf)
 {
-	if (!cur_dev || !cur_dev->block_read)
-		return -1;
+	lbaint_t count;
 
-	return cur_dev->block_read(cur_dev->dev,
-							   cur_part_info.start + block, nr_blocks, buf);
+	if (!cur_dev || !cur_dev->block_read || block > cur_part_info.size ||
+	    nr_blocks > cur_part_info.size - block)
+		return -1;
+	count = cur_dev->block_read(cur_dev->dev, cur_part_info.start + block,
+				    nr_blocks, buf);
+	return count == nr_blocks ? (int)count : -1;
 }
 
 int fat_set_blk_dev(block_dev_desc_t *dev_desc, disk_partition_t *info)
@@ -932,12 +935,17 @@ long do_fat_read_at(const char *filename, unsigned long pos, void *buffer,
 
 	mydata->sect_size = (bs.sector_size[1] << 8) + bs.sector_size[0];
 	mydata->clust_size = bs.cluster_size;
-	if (mydata->sect_size != cur_part_info.blksz)
+	if (!mydata->sect_size || mydata->sect_size != cur_part_info.blksz)
 	{
 		printf("Error: FAT sector size mismatch (fs=%hu, dev=%lu)\n",
 			   mydata->sect_size, cur_part_info.blksz);
 		return -1;
 	}
+
+	if (!mydata->clust_size || (mydata->clust_size & (mydata->clust_size - 1)) ||
+	    mydata->clust_size > MAX_CLUSTSIZE / mydata->sect_size ||
+	    PREFETCH_BLOCKS > MAX_CLUSTSIZE / mydata->sect_size)
+		return -1;
 
 	if (mydata->fatsize == 32)
 	{
@@ -981,6 +989,8 @@ long do_fat_read_at(const char *filename, unsigned long pos, void *buffer,
 		filename++;
 
 	/* Make a copy of the filename and convert it to lowercase */
+	if (strlen(filename) >= sizeof(fnamecopy))
+		goto exit;
 	strcpy(fnamecopy, filename);
 	downcase(fnamecopy);
 
@@ -1379,6 +1389,12 @@ int file_fat_detectfs(void)
 int file_fat_ls(const char *dir)
 {
 	return do_fat_read(dir, NULL, 0, LS_YES);
+}
+
+/* Directory lookup without issuing a whole-file read or logging an absent IMG. */
+long fat_file_size(const char *filename)
+{
+	return do_fat_read_at(filename, 0, NULL, 0, LS_NO);
 }
 
 long file_fat_read_at(const char *filename, unsigned long pos, void *buffer,

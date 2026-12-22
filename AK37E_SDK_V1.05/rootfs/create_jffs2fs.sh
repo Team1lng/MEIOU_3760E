@@ -1,4 +1,5 @@
 #!/bin/sh
+set -e
 
 #	mtd-utils工具集包含创建jffs2文件系统镜像的工具mkfs.jffs2，此说明主要针对
 #	此工具。

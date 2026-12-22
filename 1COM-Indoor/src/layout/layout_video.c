@@ -1,16 +1,20 @@
 #include "layout_define.h"
+#include <errno.h>
 
-extern int record_index_get(void);
-extern void record_index_set(int index);
-extern media_type record_file_type_get(void);
-extern const char* cur_record_path_get(void);
 extern int record_total_get(void);
-extern void record_total_set(int index);
+extern int record_selected_get(media_record_snapshot *out);
+extern int record_selected_path(char *path, size_t capacity, media_record_snapshot *out);
+extern int record_selected_step(int delta, media_record_snapshot *out);
+extern int record_selected_mark_read(void);
+extern void record_selection_error(int result);
+extern void record_prompt_show(enum btn_string_id message, bool return_to_list);
+extern void record_prompt_clear(void);
+extern void screen_force_refresh(void);
 
 
 static lv_task_t* layout_video_task = NULL;
 
-static void media_video_info_label_display(void);
+static bool media_video_info_label_display(void);
 static void media_video_progress_bar_display(int cur,int total);
 
 static void media_video_lock_img_display(bool en);
@@ -20,36 +24,31 @@ static void video_click_up(lv_obj_t* obj);
 static bool video_icon_is_hidden = 0;
 static bool media_video_display(void)
 {
-	int select = record_index_get();
-	int total = record_total_get();
-	media_info* info = media_info_get(record_file_type_get(), total - select - 1);
-	char file_path[64] = {0};
-	
-	strcpy(file_path,cur_record_path_get());
-	strcat(file_path,info->file_name);
-
-    // Media_bad_path_check(file_path,total - select - 1);
-	
-	printf("media_video_display file_path:%s\n\r",file_path);
+	media_record_snapshot selected;
+	char file_path[MEDIA_PATH_MAX];
+	int result = record_selected_path(file_path, sizeof(file_path), &selected);
+	if (result || selected.info.file_type != VIDEO_TYPE)
+	{
+		record_selection_error(result ? result : -ENOTSUP);
+		return false;
+	}
 	if(media_thumb_load(0,0,1024,600,file_path) == false)
 	{
-		// media_file_delete(record_file_type_get(),total - select - 1);
-		prompt_window_create(text_str(STR_FILE_CORRUPTED),video_back_btn_up);
+		record_prompt_show(STR_FILE_CORRUPTED, true);
 		return false;
 	}
 
-	media_file_new_clear(info->type, total - select - 1);
-
-	media_video_info_label_display();
-
-	media_video_lock_img_display(info->is_lock);
-
-	if(access(file_path,F_OK) != 0)
+	result = record_selected_mark_read();
+	if (result == -ESTALE || result == -ENODEV)
 	{
-		// media_file_delete(record_file_type_get(),total - select - 1);
-		prompt_window_create(text_str(STR_FILE_CORRUPTED),video_back_btn_up);
+		record_selection_error(result);
 		return false;
 	}
+	if (result && result != -EROFS)
+		record_prompt_show(STR_FILE_RW_ERROR, false);
+	if (!media_video_info_label_display())
+		return false;
+	media_video_lock_img_display(selected.info.is_lock);
 	return true;
 }
 
@@ -137,33 +136,28 @@ static void media_video_left_btn_down(lv_obj_t* obj)
 	media_video_btn_state_set(obj,LV_STATE_PRESSED);
 }
 
+static void media_video_step(int delta)
+{
+	video_play_stop();
+	media_record_snapshot selected;
+	int result = record_selected_step(delta, &selected);
+	if (result)
+	{
+		record_selection_error(result);
+		return;
+	}
+	if (selected.info.file_type == VIDEO_TYPE)
+		goto_layout(pLAYOUT(video));
+	else if (selected.info.file_type == PHOTO_TYPE)
+		goto_layout(pLAYOUT(photo));
+	else
+		record_selection_error(-ENOTSUP);
+}
 
 static void media_video_left_btn_up(lv_obj_t* obj)
 {
 	media_video_btn_state_set(obj,LV_STATE_DEFAULT);
-	
-	video_play_stop();
-
-	int select_index = record_index_get();
-	int media_total = record_total_get();
-	select_index -= 1;
-	if(select_index  <0)
-	{
-		select_index = media_total -1;
-	}
-	record_index_set(select_index);
-	media_info* info = media_info_get(record_file_type_get(), media_total - select_index - 1);
-	if(info->file_type == VIDEO_TYPE)
-	{
-		//media_video_info_label_display();
-		// media_video_display();
-		goto_layout(pLAYOUT(video));
-	}
-	else if(info->file_type == PHOTO_TYPE)
-	{
-		goto_layout(pLAYOUT(photo));
-	}	
-
+	media_video_step(1);
 }
 
 static void media_video_left_btn_create(void)
@@ -192,31 +186,7 @@ static void media_video_right_btn_down(lv_obj_t* obj)
 static void media_video_right_btn_up(lv_obj_t* obj)
 {
 	media_video_btn_state_set(obj,LV_STATE_DEFAULT);
-
-	video_play_stop();
-
-	int select_index = record_index_get();
-	int media_total = record_total_get();
-	select_index += 1;
-	if(select_index  == (media_total))
-	{
-		select_index = 0;
-	}
-	record_index_set(select_index);
-	media_info* info = media_info_get(record_file_type_get(), media_total - select_index - 1);
-	if(info->file_type == VIDEO_TYPE)
-	{
-		//media_video_info_label_display();
-		// media_video_display();
-		goto_layout(pLAYOUT(video));
-		// extern	bool media_thumb_decode_refresh(int handle);
-		// extern int media_h264_decode_handle_id_get(void);
-		// media_thumb_decode_refresh(media_h264_decode_handle_id_get());
-	}
-	else if(info->file_type == PHOTO_TYPE)
-	{
-		goto_layout(pLAYOUT(photo));
-	}
+	media_video_step(-1);
 }
 
 static void media_video_right_btn_create(void)
@@ -235,45 +205,43 @@ static void media_video_right_btn_create(void)
 
 
 
-static void media_video_info_label_display(void)
+static bool media_video_info_label_display(void)
 {
 	lv_obj_t* parent = lv_obj_get_child_form_id(lv_scr_act(), 0);
 	if(parent != NULL)
 	{		
-		int select = record_index_get();
-		int total = record_total_get();
-		media_info* info = media_info_get(record_file_type_get(), total - select - 1);
+		media_record_snapshot selected;
+		int result = record_selected_get(&selected);
+		if (result)
+		{
+			record_selection_error(result);
+			return false;
+		}
+		const media_info *info = &selected.info;
 
 	
 		lv_obj_t* label_channel = lv_obj_get_child_form_id(parent, 0);
 		if(label_channel != NULL)
 		{
 			lv_label_set_text(label_channel, info->ch == MON_CH_DOOR_1?"Door 1":info->ch == MON_CH_DOOR_2?"Door 2":info->ch == MON_CH_CCTV_1?"CAM 1":"CAM 2");
+			lv_obj_align(label_channel, parent, LV_ALIGN_IN_TOP_LEFT, 0, 0);
 		}
 
 		lv_obj_t* label_time = lv_obj_get_child_form_id(parent, 1);
 		if(label_time != NULL)
 		{
-			char str[128] = {"0"};
-			strncpy(&str[0],&info->file_name[0],4);
-			str[4] = '-';
-			strncat(&str[5],&info->file_name[4],2);
-			str[7] = '-';
-			strncat(&str[8],&info->file_name[6],2);
-			str[10] = ' ';
-			str[11] = ' ';
-			
-			strncat(&str[12],&info->file_name[9],2);
-			str[14] = ':';
-			strncat(&str[15],&info->file_name[11],2);
-			str[17] = ':';
-			strncat(&str[18],&info->file_name[13],2);
+			char str[128];
+			if (strlen(info->file_name) >= 15)
+				snprintf(str, sizeof(str), "%.4s-%.2s-%.2s  %.2s:%.2s:%.2s", info->file_name,
+					info->file_name + 4, info->file_name + 6, info->file_name + 9,
+					info->file_name + 11, info->file_name + 13);
+			else
+				snprintf(str, sizeof(str), "%s", info->file_name);
 			lv_label_set_text(label_time, str);
+			lv_obj_align(label_time, parent, LV_ALIGN_IN_BOTTOM_LEFT, 0, 0);
 		}
-		
-		lv_obj_align(label_channel, parent, LV_ALIGN_IN_TOP_LEFT, 0, 0);
-		lv_obj_align(label_time, parent, LV_ALIGN_IN_BOTTOM_LEFT, 0, 0);
 	}
+	return true;
 }
 
 static void media_video_info_label_create(void)
@@ -365,17 +333,16 @@ static void media_video_play_btn_up(lv_obj_t* obj)
 {
 	if(video_play_get_status() == 0)
 	{
-		Debug("=================================\n");
-		int select = record_index_get();
-		int total = record_total_get();
-		media_info* info = media_info_get(record_file_type_get(),total - select -1);
-		char file_path[64] = {0};
-		
-		strcpy(file_path,cur_record_path_get());
-		strcat(file_path,info->file_name);
-		
-		video_play_open(file_path);
-		// fb_video_mode_enable(true);
+		media_record_snapshot selected;
+		char file_path[MEDIA_PATH_MAX];
+		int result = record_selected_path(file_path, sizeof(file_path), &selected);
+		if (result || selected.info.file_type != VIDEO_TYPE)
+		{
+			record_selection_error(result ? result : -ENOTSUP);
+			return;
+		}
+		if (!video_play_open(file_path))
+			record_prompt_show(STR_DEVICE_BUSY, false);
 	}
 	else
 	{
@@ -410,25 +377,27 @@ static void media_video_play_btn_create(void)
 
 static void layout_video_timer_task(lv_task_t* task_t)
 {
-	char* play_state = (char*)task_t->user_data;
-	char cur_state = video_play_get_status();
-	if((*play_state) != cur_state)
-	{
-		* play_state = cur_state;
-		media_video_play_btn_display();
-
-		int cur,total;
-		video_play_duration_get(&cur,&total);
-		media_video_progress_bar_display(cur,total);
-
-		Debug("cur :%d======================================total:%d\n\r",cur,total);
+	enum video_play_update update = video_play_take_update();
+	if (update == VIDEO_PLAY_UNAVAILABLE)
+		record_prompt_show(STR_DEVICE_BUSY, false);
+	else if (update == VIDEO_PLAY_INVALID_FILE)
+		record_prompt_show(STR_FILE_CORRUPTED, true);
+	else if (update == VIDEO_PLAY_FIRST_FRAME) {
+		fb_video_mode_enable(true);
+		screen_force_refresh();
 	}
 
-	if(cur_state == 1)
-	{
-		int cur,total;
-		video_play_duration_get(&cur,&total);
-		media_video_progress_bar_display(cur,total);
+	char *play_state = task_t->user_data;
+	char cur_state = video_play_get_status();
+	bool changed = *play_state != cur_state;
+	if (changed) {
+		*play_state = cur_state;
+		media_video_play_btn_display();
+	}
+	if (cur_state == 1 || changed) {
+		int cur = 0, total = 0;
+		if (video_play_duration_get(&cur, &total) && total > 0)
+			media_video_progress_bar_display(cur, total);
 	}
 }
 
@@ -440,7 +409,7 @@ static void media_video_progress_bar_display(int cur,int total)
 		// Debug("cur :%d======================================total:%d\n\r",cur,total);
 		lv_bar_set_range(obj, 0, 1000);
 		lv_bar_set_anim_time(obj, 30);
-		lv_bar_set_value(obj, cur*1000/total, LV_ANIM_OFF);
+		lv_bar_set_value(obj, (int)((int64_t)cur * 1000 / total), LV_ANIM_OFF);
 	}
 }
 
@@ -545,6 +514,7 @@ static void LAYOUT_ENETER_FUNC(video)
 
 static void LAYOUT_QUIT_FUNC(video)
 {
+	record_prompt_clear();
 	// extern unsigned long long os_get_ms(void);
 	// unsigned long long x = os_get_ms();
 	sdcard_event_register(NULL);

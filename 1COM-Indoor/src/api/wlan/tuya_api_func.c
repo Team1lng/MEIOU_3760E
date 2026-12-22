@@ -390,7 +390,8 @@ bool tuya_api_weather_get(void)
 ***********************************************/
 E_SD_STATUS tuya_ipc_sd_get_status(VOID)
 {
-    return is_sdcard_insert() ? SD_STATUS_NORMAL: SD_STATUS_NOT_EXIST;
+    if (format_sd_card_status()) return SD_STATUS_FORMATING;
+    return tuya_sd_storage_ready() ? SD_STATUS_NORMAL : SD_STATUS_NOT_EXIST;
 }
 
 /***********************************************
@@ -400,7 +401,7 @@ E_SD_STATUS tuya_ipc_sd_get_status(VOID)
 ***********************************************/
 CHAR_T * tuya_ipc_get_sd_mount_path(VOID)
 {
-    return SD_BASE_PATH;
+    return TUYA_SD_PATH;
 }
 
 /***********************************************
@@ -448,7 +449,7 @@ VOID tuya_ipc_sd_get_capacity(UINT_T * p_total, UINT_T * p_used, UINT_T * p_free
 STREAM_STORAGE_WRITE_MODE_E tuya_ipc_sd_get_mode_config(void)
 {
 // printf("=====%s:%d =======\n",__func__,__LINE__);
-    return SS_WRITE_MODE_EVENT;
+    return tuya_sd_storage_ready() ? SS_WRITE_MODE_EVENT : SS_WRITE_MODE_NONE;
 }
 
 /***********************************************
@@ -507,7 +508,7 @@ void* thread_sd_format(void* arg)
     s_sd_format_progress = 100;
     IPC_APP_report_sd_format_status(s_sd_format_progress);
 	
-    tuya_ipc_ss_set_write_mode(SS_WRITE_MODE_EVENT);
+    tuya_ipc_ss_set_write_mode(tuya_ipc_sd_get_mode_config());
     
     // handle_DP_SD_STORAGE_ONLY_GET(NULL);
     printf("format sd_card finish!!!!\r\n");
@@ -885,7 +886,9 @@ bool tuya_net_time_sync(struct tm *local_time){
     TIME_T time_utc;
     INT_T time_zone;
     OPERATE_RET ret = tuya_ipc_get_service_time_force(&time_utc, &time_zone);
-	ret += tuya_ipc_get_local_time(time_utc,local_time);
+    if (ret != OPRT_OK)
+        return false;
+    ret = tuya_ipc_get_local_time(time_utc, local_time);
     // DEBUG_LOG("\n\r Now Server Time: %d-%d-%d  %d:%d:%d \n\r",
     //        local_time->tm_year,
     //        local_time->tm_mon,

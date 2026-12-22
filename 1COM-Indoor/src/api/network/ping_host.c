@@ -10,6 +10,7 @@
 #include <stdio.h>
 #include <time.h>
 #include <linux/errno.h>
+#include "../wlan/wlan.h"
 /**
  * @description:  打印调用system执行的命令, 可以按printf格式输入
  * @date   2023-11-21 20:38:25
@@ -68,6 +69,7 @@ static int Wlan0DeviceCheak(void)
     }
 
     // 配置 ifreq 结构体
+    memset(&ifr, 0, sizeof(ifr));
     strncpy(ifr.ifr_name, "wlan0", IFNAMSIZ - 1);
 
     // 使用 ioctl 检查设备是否存在
@@ -115,6 +117,7 @@ int Wlan0WapStateCheck(void)
     // 读取命令输出
     if (fgets(state, sizeof(state), fp) == NULL)
     {
+        pclose(fp);
         printf("Failed to read output\n");
         return -1;
     }
@@ -142,32 +145,30 @@ int Wlan0WapStateCheck(void)
     interface:网卡接口
     gateway:网关地址暂存区
  **************************************************************************/
-int GetDefaultGateway(const char *interface, char *gateway)
+static int GetDefaultGateway(const char *interface, char gateway[INET_ADDRSTRLEN])
 {
     char command[MAX_COMMAND];
     char line[MAX_COMMAND];
+    struct in_addr address;
     FILE *fp;
 
-    // 构建要执行的命令
-    snprintf(command, sizeof(command), "ip route show dev %s | awk '/default/ {print $3}'", interface);
-
-    // 执行命令并打开管道获取输出
+    snprintf(command, sizeof(command),
+             "ip route show dev %s | awk '$1 == \"default\" && $2 == \"via\" {print $3; exit}'",
+             interface);
     fp = popen(command, "r");
     if (fp == NULL)
-    {
-        printf("Failed to run command\n");
         return 0;
-    }
 
-    // 读取命令输出，获取网关地址
-    if (fgets(line, sizeof(line) - 1, fp) != NULL)
-    {
-        // 去除可能的换行符
-        line[strcspn(line, "\n")] = 0;
-        strncpy(gateway, line, sizeof(line));
-    }
-
+    int have_gateway = fgets(line, sizeof(line), fp) != NULL;
     pclose(fp);
+    if (!have_gateway)
+        return 0;
+
+    line[strcspn(line, "\n")] = '\0';
+    if (inet_pton(AF_INET, line, &address) != 1)
+        return 0;
+
+    memcpy(gateway, line, strlen(line) + 1);
     return 1;
 }
 
@@ -225,13 +226,20 @@ int PingGateway(const char *interface)
 #define PING_TIMEOUT 2 // Ping 超时时间，单位为秒
     int ret;
     char command[MAX_COMMAND];
-    char gateway[20];
+    char gateway[INET_ADDRSTRLEN];
 
-    GetDefaultGateway(interface, gateway);
+    if (!GetDefaultGateway(interface, gateway))
+        return -1;
     snprintf(command, sizeof(command), "ping -I %s -c 1 -W %d %s > /dev/null 2>&1", interface, PING_TIMEOUT, gateway);
 
     ret = system(command);
     return ret;
+}
+
+int Wlan0UsesRtl8188(void)
+{
+    return access("/usr/modules/rtl8188ftv.ko", F_OK) == 0 ||
+           access("/sys/module/rtl8188ftv", F_OK) == 0;
 }
 
 /*************************************************************************
@@ -251,49 +259,43 @@ int PingGateway(const char *interface)
 int Wlan0HealthCheck(int interval, int fail_count, void (*fail_handler)(void *))
 {
     static struct timespec time;
-    static int handler_flag = 0; /* 异常处理标志：若执行异常处理后，作为下一次异常处理判断条件，当网络通讯正常时清零 */
-    static int fail = 0;
+    static int failures;
+    static int legacy_handler_called;
 
-    /* 间隔 interval 毫秒进入一次检测*/
-    if (DiffClockTimeMs(&time) > interval)
+    if (interval < 0 || DiffClockTimeMs(&time) <= (unsigned int)interval)
+        return 0;
+    GetClockTimeMs(&time);
+
+    int rtl8188 = Wlan0UsesRtl8188();
+    int recover = rtl8188;
+    int status = -1;
+    if (Wlan0DeviceCheak() == 0)
     {
-        GetClockTimeMs(&time);
-        if (Wlan0DeviceCheak())
+        int association = Wlan0WapStateCheck();
+        if (association == 0)
         {
-            return -1;
+            status = 2;
         }
-
-        /* 判断wlan0连接状态，若为连接网络则退出检测 */
-        if (!Wlan0WapStateCheck())
+        /* Other radios also probe the gateway when wpa_cli has no status. */
+        else if (association > 0 || !rtl8188)
         {
-            printf("WiFi is disconnected.\n");
-            return 2;
-        }
-
-        /* 尝试Ping Wlan0网卡默认网关 */
-        if (PingGateway("wlan0"))
-        {
-            printf("Failed to ping gateway. WiFi connection might be unstable.fail:%d\n", fail);
-            /* Ping失败达到一定次数 */
-            if ((++fail) >= fail_count)
+            if (PingGateway("wlan0") == 0)
             {
-                fail = 0;
-                /* 若网络异常及未进行过异常处理，且wifi热点个数仅一个 */
-                if (!handler_flag /*&& CountWifiNetworks() <= 1*/)
-                {
-                    if (fail_handler)
-                    {
-                        /* 异常处理标志 */
-                        handler_flag = 1;
-                        fail_handler(NULL);
-                    }
-                }
+                failures = legacy_handler_called = 0;
+                return 1;
             }
-            return -1;
+            recover = 1;
         }
-        /* 网络通讯正常，清除异常标志 */
-        fail = handler_flag = 0;
-        return 1;
     }
-    return 0;
+
+    if (recover && fail_handler && ++failures >= fail_count)
+    {
+        failures = 0;
+        if (rtl8188 || !legacy_handler_called)
+        {
+            legacy_handler_called = 1;
+            fail_handler(NULL);
+        }
+    }
+    return status;
 }

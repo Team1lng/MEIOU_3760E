@@ -1132,7 +1132,7 @@ int spi_flash_write_extra(struct spi_flash *flash, const u8 *cmd,
 	if (ret < 0)
 	{
 		debug("SF: enabling write failed\n");
-		return ret;
+		goto out;
 	}
 
 	if (data_len == 0)
@@ -1143,14 +1143,18 @@ int spi_flash_write_extra(struct spi_flash *flash, const u8 *cmd,
 	{
 		debug("SF: Failed to send command (%zu bytes): %d\n",
 			  cmd_len, ret);
+		goto out;
 	}
-	else if (data_len != 0)
+	if (data_len != 0)
 	{
 		ret = spi_xfer(spi, data_len * 8, data, NULL,
 					   SPI_XFER_END | xfer_ctl->txd_bus_width);
 		if (ret)
+		{
 			debug("SF: Failed to transfer %zu bytes of data: %d\n",
-				  data_len, ret);
+			      data_len, ret);
+			goto out;
+		}
 	}
 
 	ret = spi_flash_cmd_wait_ready(flash, timeout);
@@ -1158,9 +1162,9 @@ int spi_flash_write_extra(struct spi_flash *flash, const u8 *cmd,
 	{
 		debug("SF: write %s timed out\n",
 			  timeout == SPI_FLASH_PROG_TIMEOUT ? "program" : "page erase");
-		return ret;
 	}
 
+out:
 	spi_release_bus(spi);
 
 	return ret;

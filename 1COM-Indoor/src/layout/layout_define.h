@@ -504,6 +504,7 @@ char *data_fmt_string_get(struct tm *time);
 typedef uint8_t language;
 
 bool goto_layout(const layout *layout);
+bool layout_media_waiting(void);
 const layout *current_layout_get(void);
 const layout *prev_layout_get(void);
 
@@ -605,6 +606,9 @@ void layout_call_init(void);
 void device_id_repeat_func(unsigned long arg1, unsigned long arg2);
 
 void dev_info_status_callback(unsigned long arg1, unsigned long arg2);
+void dev_info_status_hide(void);
+void standby_enter_from_home(void);
+void standby_status_refresh_after_flip(void);
 
 lv_obj_t *prompt_window;
 lv_obj_t *prompt_window_create(char *str, void (*up)(lv_obj_t *obj));
@@ -684,6 +688,8 @@ DEFINE_LAYOUT(file_list);
 DEFINE_LAYOUT(family_transfer);
 DEFINE_LAYOUT(device_transfer);
 DEFINE_LAYOUT(dev_busy);
+
+void standby_resource_prewarm(void);
 
 extern user_ring_info ring_attr;
 

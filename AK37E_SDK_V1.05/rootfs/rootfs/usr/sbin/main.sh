@@ -1,6 +1,6 @@
 #!/bin/sh
 
-function get_partition_dev()
+get_partition_dev()
 {
 	mtdblockid=`cat /proc/mtd| grep "$1"| grep -E -o "mtd[0-9]+" | grep -E -o "[0-9]+"`
 	if [ "$mtdblockid" != "" ];then
@@ -67,7 +67,15 @@ insmod /usr/modules/ak_mci.ko
 
 
 #安装fb驱动，检查lcd屏参，加载触摸驱动
-insmod /usr/modules/ak_fb.ko
+if [ -d /sys/module/ak_fb ] || [ ! -x /usr/sbin/meiou-boot-logo ] ||
+	! /usr/sbin/meiou-boot-logo --load-fb; then
+	if [ ! -d /sys/module/ak_fb ]; then
+		insmod /usr/modules/ak_fb.ko || echo "ak_fb: load failed"
+	fi
+	if [ -x /usr/sbin/meiou-boot-logo ]; then
+		/usr/sbin/meiou-boot-logo || echo "meiou-boot-logo: skipped"
+	fi
+fi
 insmod /usr/modules/ak_gui.ko
 lcd_panel=$(cat /sys/module/ak_fb/parameters/panel_compatible 2>/dev/null)
 echo "$lcd_panel"
@@ -110,65 +118,24 @@ else
 cat /etc/config/mac.txt | xargs -i /sbin/ifconfig eth0 hw ether {}
 fi
 
-# modprobe cfg80211
-echo 26 > /sys/class/gpio/export
-status=$(cat /sys/class/gpio/gpio26/value)
-# if [ "$status" = "1" ]; then
-#     echo "检测非SE版本,插入WIFI、USB模块"
-# 	modprobe cfg80211.ko
-	
-# 	modprobe usb-common
-# 	modprobe usbcore
-# 	insmod /usr/modules/ak_hcd.ko
-# 	insmod /usr/modules/mii.ko
-# 	
-# 	insmod /usr/modules/cdc_ether.ko
-
-# 	if test  -f "/usr/modules/wifi_soc.ko" ; then
-# 		# wifi_driver.sh sta &
-# 		insmod /usr/modules/plat_soc.ko
-# 		insmod /usr/modules/wifi_soc.ko
-# 	else
-# 		echo 83 > /sys/class/gpio/export
-# 		echo out > sys/class/gpio/gpio83/direction
-# 		echo 0 > sys/class/gpio/gpio83/value
-# 		if [ "$ft5446u" = "okay" ]; then
-# 			 insmod /usr/modules/rtl8731ftv.ko
-# 			# insmod /usr/modules/hi3881.ko
-# 		else
-# 			insmod /usr/modules/rtl8731ftv.ko
-# 			# insmod /usr/modules/hi3881.ko
-# 		fi
-# 	fi
-
- # 插入3881wifi模块
-if [ "$status" = "1" ]; then
-    echo "检测非SE版本,插入WIFI、USB模块"
-	modprobe cfg80211.ko
-	if test  -f "/usr/modules/wifi_soc.ko" ; then
-		# wifi_driver.sh sta &
-		insmod /usr/modules/plat_soc.ko
-		insmod /usr/modules/wifi_soc.ko
-	else
-		if [ "$ft5446u" = "okay" ]; then
-			insmod /usr/modules/hi3881.ko
-		else
-			insmod /usr/modules/hi3881.ko
-		fi
-	fi
-
-	modprobe usb-common
-	modprobe usbcore
-	insmod /usr/modules/ak_hcd.ko
-	insmod /usr/modules/mii.ko
-	insmod /usr/modules/usbnet.ko
-	insmod /usr/modules/cdc_ether.ko
-	sleep 1
-	wpa_supplicant -Dnl80211 -i wlan0 -c /etc/config/wpa_supplicant.conf -B &
-	udhcpc -i wlan0 &
-	sleep 1
+# Start Wi-Fi and keep the USB host available on other non-SE configurations.
+if [ -f /usr/modules/rtl8188ftv.ko ]; then
+	/usr/sbin/wifi_driver.sh boot || echo "RTL8188FTV Wi-Fi start failed"
 else
-    echo "检测SE版本,不插入WIFI、USB模块"
+	if [ ! -d /sys/class/gpio/gpio26 ]; then
+		echo 26 > /sys/class/gpio/export
+	fi
+	status=$(cat /sys/class/gpio/gpio26/value 2>/dev/null)
+	if [ "$status" = "1" ]; then
+		if [ ! -d /sys/class/gpio/gpio83 ]; then
+			echo 83 > /sys/class/gpio/export
+		fi
+		echo low > /sys/class/gpio/gpio83/direction
+		modprobe cfg80211.ko
+		modprobe usb-common
+		modprobe usbcore
+		insmod /usr/modules/ak_hcd.ko
+	fi
 fi
 # mount yaffs2 file-system.
 # mount -t yaffs2 /dev/mtdblock9 /data

@@ -7,6 +7,7 @@
 #include <string.h>
 #include <unistd.h>
 #include <stdio.h>
+#include <stdatomic.h>
 #include "wlan.h"
 #include "../../lvgl/lvgl.h"
 
@@ -19,6 +20,13 @@
 static int scanned_wifi_index = 0;
 static linked_info wifi_wlan0 = {0};
 static wifi_info scanned_wifi[MAX_WIFI_SCAN] = {{"\0", "\0", 0, false, false}};
+
+static atomic_bool wifi_manually_disconnected;
+
+bool wifi_reconnect_allowed(void)
+{
+    return !atomic_load(&wifi_manually_disconnected);
+}
 
 static bool wifi_usb_enable = true;
 #define WIFI_USB_DETECT_PIN 26
@@ -351,6 +359,7 @@ void wpa_cli_connect_new_wifi(char *ssid, char *psk)
     if (wpa_cli_connect_run)
         return;
 
+    atomic_store(&wifi_manually_disconnected, false);
     wpa_cli_connect_run = true;
     connect_new_wifi_ssid = ssid;
     connect_new_wifi_psk = psk;
@@ -717,6 +726,7 @@ void turn_off_wlan_connect(void)
 
 void turn_on_walan_reconnect(void)
 {
+    atomic_store(&wifi_manually_disconnected, false);
 
     // system("wpa_cli -i wlan0 enable_network 0");
     // printf("############wlan0 up!\n");
@@ -727,6 +737,7 @@ void turn_on_walan_reconnect(void)
 
 void turn_off_wlan_break(void)
 { // 关闭wifi连接
+    atomic_store(&wifi_manually_disconnected, true);
 
     // system("wpa_cli -i wlan0 disable_network 0");
 

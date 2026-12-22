@@ -765,9 +765,24 @@ void usb_read_port_complete(struct urb *purb, struct pt_regs *regs)
 
 	if (purb->status == 0) {
 
-		if ((purb->actual_length > MAX_RECVBUF_SZ) || (purb->actual_length < RXDESC_SIZE)) {
-			RTW_INFO("%s()-%d: urb->actual_length:%u, MAX_RECVBUF_SZ:%u, RXDESC_SIZE:%u\n"
-				, __FUNCTION__, __LINE__, purb->actual_length, MAX_RECVBUF_SZ, RXDESC_SIZE);
+		/* 同一个 skb 被重复 skb_put 会直接把内核打挂（skb_over_panic）：
+		 * ak_hcd 在 reset_otg 流程中会对已完成的 URB 再次 giveback，此时
+		 * precvbuf->pskb 仍指向上一次已经 put 过的 skb，tail 继续后移就越界。
+		 * 现场（2026-11-24）：len:7990 = 早先 7671 + 本次 319 > skb 可写 7968，
+		 *   tail 0xc2da9f56 已超出 end 0xc2da9f40 → Kernel panic in interrupt。
+		 * 因此除了检查 MAX_RECVBUF_SZ，再用 skb_tailroom() 兜底：
+		 * 空间不够就丢掉这一包并重建缓冲区，宁可少一个包也不能 panic。
+		 */
+		if ((purb->actual_length > MAX_RECVBUF_SZ) || (purb->actual_length < RXDESC_SIZE)
+			|| (precvbuf->pskb == NULL)
+			|| (purb->actual_length > skb_tailroom(precvbuf->pskb))) {
+			RTW_INFO("%s()-%d: urb->actual_length:%u, MAX_RECVBUF_SZ:%u, RXDESC_SIZE:%u, tailroom:%d\n"
+				, __FUNCTION__, __LINE__, purb->actual_length, MAX_RECVBUF_SZ, RXDESC_SIZE,
+				precvbuf->pskb ? skb_tailroom(precvbuf->pskb) : -1);
+			if (precvbuf->pskb) {
+				dev_kfree_skb_any(precvbuf->pskb);
+				precvbuf->pskb = NULL;
+			}
 			rtw_read_port(padapter, precvpriv->ff_hwaddr, 0, (unsigned char *)precvbuf);
 		} else {
 			rtw_reset_continual_io_error(adapter_to_dvobj(padapter));
@@ -918,9 +933,24 @@ void usb_read_port_complete(struct urb *purb, struct pt_regs *regs)
 
 	if (purb->status == 0) {
 
-		if ((purb->actual_length > MAX_RECVBUF_SZ) || (purb->actual_length < RXDESC_SIZE)) {
-			RTW_INFO("%s()-%d: urb->actual_length:%u, MAX_RECVBUF_SZ:%u, RXDESC_SIZE:%u\n"
-				, __FUNCTION__, __LINE__, purb->actual_length, MAX_RECVBUF_SZ, RXDESC_SIZE);
+		/* 同一个 skb 被重复 skb_put 会直接把内核打挂（skb_over_panic）：
+		 * ak_hcd 在 reset_otg 流程中会对已完成的 URB 再次 giveback，此时
+		 * precvbuf->pskb 仍指向上一次已经 put 过的 skb，tail 继续后移就越界。
+		 * 现场（2026-11-24）：len:7990 = 早先 7671 + 本次 319 > skb 可写 7968，
+		 *   tail 0xc2da9f56 已超出 end 0xc2da9f40 → Kernel panic in interrupt。
+		 * 因此除了检查 MAX_RECVBUF_SZ，再用 skb_tailroom() 兜底：
+		 * 空间不够就丢掉这一包并重建缓冲区，宁可少一个包也不能 panic。
+		 */
+		if ((purb->actual_length > MAX_RECVBUF_SZ) || (purb->actual_length < RXDESC_SIZE)
+			|| (precvbuf->pskb == NULL)
+			|| (purb->actual_length > skb_tailroom(precvbuf->pskb))) {
+			RTW_INFO("%s()-%d: urb->actual_length:%u, MAX_RECVBUF_SZ:%u, RXDESC_SIZE:%u, tailroom:%d\n"
+				, __FUNCTION__, __LINE__, purb->actual_length, MAX_RECVBUF_SZ, RXDESC_SIZE,
+				precvbuf->pskb ? skb_tailroom(precvbuf->pskb) : -1);
+			if (precvbuf->pskb) {
+				dev_kfree_skb_any(precvbuf->pskb);
+				precvbuf->pskb = NULL;
+			}
 			rtw_read_port(padapter, precvpriv->ff_hwaddr, 0, (unsigned char *)precvbuf);
 		} else {
 			rtw_reset_continual_io_error(adapter_to_dvobj(padapter));
@@ -1022,6 +1052,17 @@ u32 usb_read_port(struct intf_hdl *pintfhdl, u32 addr, u32 cnt, u8 *rmem)
 	}
 
 recv_buf_hook:
+	/* 重新挂 URB 前把 skb 的 tail/len 复位。
+	 * 正常情况下每个 URB 都用新 skb（complete 里置 NULL 后重建），但 ak_hcd
+	 * 的 reset_otg 路径会重复回调已完成的 URB，此时 pskb 是上一次已 put 过的
+	 * 对象，tail 会一包一包往后累加，最终越过 end 触发 skb_over_panic。
+	 * 这里复位是幂等的：新分配的 skb 本就在 data 位置，重置无副作用。
+	 */
+	if (precvbuf->pskb) {
+		precvbuf->pskb->len = 0;
+		skb_reset_tail_pointer(precvbuf->pskb);
+	}
+
 	precvbuf->phead = precvbuf->pskb->head;
 	precvbuf->pdata = precvbuf->pskb->data;
 	precvbuf->ptail = skb_tail_pointer(precvbuf->pskb);

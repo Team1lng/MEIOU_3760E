@@ -18,10 +18,15 @@
 #include "anycloud_ak37e_common.dtsi"
 #include "anycloud_ak37e_pinctrl.dtsi"
 
-#define CMA_RESERVED_MEMORY_BASE  0x83000000 /* 0x83000000 */
-#define CMA_RESERVED_MEMORY_SIZE  0x100000  /* 0x1000000 */
-#define DMA_RESERVED_MEMORY_BASE  0x81400000 /*0x81400000 */
-#define DMA_RESERVED_MEMORY_SIZE  0x2A00000 /*  0x2800000*/
+/* 与 V1.10(AnyCloud37E_SDK_V1.10) 对齐：ION/DMA carveout 由 32MiB 改为 16MiB。
+ * 原 32MiB 导致内核只剩 18896K 可用内存(app 一跑就 OOM 被杀，界面画不出来),
+ * V1.10 同样硬件是 35788K 可用。DMA 段 0x81400000+16MiB = 0x82400000,
+ * CMA 紧随其后 8MiB，两者不重叠。
+ */
+#define CMA_RESERVED_MEMORY_BASE  0x82400000
+#define CMA_RESERVED_MEMORY_SIZE  0x00800000
+#define DMA_RESERVED_MEMORY_BASE  0x81400000
+#define DMA_RESERVED_MEMORY_SIZE  0x01000000
 / {
     model = "anyka,ak37e";
     compatible = "anyka,ak3760e";

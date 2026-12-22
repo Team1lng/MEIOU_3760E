@@ -1,7 +1,13 @@
 #include "leo_api.h"
 #include "file_api.h"
+#include <errno.h>
+#include <fcntl.h>
+#include <string.h>
+#include <unistd.h>
 #include "stdio.h"
 #include "video_decode.h"
+
+extern bool jpg_record_indexed(const char *file_path, char mode, const media_record_snapshot *record);
 /***********************************
 
 检查记录文件参数是否正确
@@ -56,7 +62,7 @@ static char record_video_info(MONITOR_CH ch, int *width, int *height)
 	return 1;
 }
 
-static enum delete_flag check_record_type_parameter(char mode)
+static media_type check_record_type_parameter(char mode)
 {
 	switch (mode)
 	{
@@ -83,14 +89,17 @@ void alarm_record_add(int sense)
 		return;
 	}
 
-	char file_path[128] = {0};
-	if (create_one_media_file(FILE_TYPE_SD_ALARM, sense, REC_MODE_ALARM, TEXT_TYPE, file_path) == false)
+	char file_path[MEDIA_PATH_MAX] = {0};
+	media_record_snapshot created;
+	int result = media_record_create(FILE_TYPE_SD_ALARM, sense, REC_MODE_ALARM,
+		TEXT_TYPE, file_path, sizeof(file_path), &created);
+	if (result && result != -EUCLEAN)
 	{
-
-		printf("failed to create media file \n\r");
+		printf("failed to create alarm record: %d\n", result);
 		return;
 	}
-	system("sync");
+	if (result) printf("alarm record durability unconfirmed: %d\n", result);
+	sync();
 }
 
 MONITOR_CH video_channel_temp = MON_CH_NONE;
@@ -107,32 +116,49 @@ static void record_video_finish_callback(const char *path)
 		return;
 	}
 
-	char file_path[128] = {0};
-	if (create_one_media_file(check_record_type_parameter(mode_temp), video_channel_temp, mode_temp, VIDEO_TYPE, file_path) == false)
+	char file_path[MEDIA_PATH_MAX] = {0};
+	media_record_snapshot created;
+	int result = media_record_create(check_record_type_parameter(mode_temp),
+		video_channel_temp, mode_temp, VIDEO_TYPE,
+		file_path, sizeof(file_path), &created);
+	if (result && result != -EUCLEAN)
 	{
 		mode_temp = 0;
-		printf("failed to create media file \n\r");
+		printf("failed to create video record: %d\n", result);
 		return;
 	}
-
+	/* -EUCLEAN still appended this exact record. Finalize its media before the
+	 * recorder removes the remaining temporary path after this callback. */
+	if (result) printf("video record durability unconfirmed: %d\n", result);
+	/* The index commit precedes the AVI rename. Flush the target directory
+	 * again after that rename, without syncing other mounts. */
+	char *base = strrchr(file_path, '/');
+	int dest = -1;
+	if (base) {
+		*base = '\0';
+		dest = open(file_path, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+		*base = '/';
+	}
 	int ret = rename(path, file_path);
-	printf("TEMP_FILE:%s   FILE_PATH:%s       RENAME RET:%d\n\r", path, file_path, ret);
-	// char cmd[128] = {0};
-	// sprintf(cmd, "mv %s %s", path, file_path);
-	// system(cmd);
-	// media_file_bad_check(file_path);
-	system("sync");
+	if (!ret) {
+		int rc = -1;
+		if (dest >= 0) {
+			do { rc = fsync(dest); } while (rc < 0 && errno == EINTR);
+		}
+		if (rc < 0)
+			fprintf(stderr, "Video rename durability unconfirmed: %s\n", file_path);
+	} else {
+		fprintf(stderr, "Video rename failed: %s: %s\n", file_path, strerror(errno));
+	}
+	if (dest >= 0)
+		close(dest);
 
-	usleep(1000);
-
-	if (access(file_path, F_OK) != 0)
+	if (ret != 0 || access(file_path, F_OK) != 0)
 	{
-		printf("create_one_media_file %s not exist  !!! ====>>> delete .config info\n\r", file_path);
-		int total = media_file_total_get(check_record_type_parameter(mode_temp), false);
-		media_file_delete(check_record_type_parameter(mode_temp), total - 1);
+		int cleanup = media_record_delete(&created);
+		if (cleanup) printf("video record cleanup incomplete: %d\n", cleanup);
 	}
 	mode_temp = 0;
-	// printf("record video:%s \n", file_path);
 }
 /**********************************************
 mode: 记录模式 手动,自动，移动侦测。
@@ -151,7 +177,7 @@ bool record_video_start(char mode, char audio_from, MONITOR_CH video_channel)
 		return false;
 	}
 
-	if (check_record_video_parameter(mode, audio_from, video_channel) == false)
+	if (!media_record_local_ready() || !check_record_video_parameter(mode, audio_from, video_channel))
 	{
 		Debug_Lib("\n\n\n\n");
 		return false;
@@ -164,7 +190,7 @@ bool record_video_start(char mode, char audio_from, MONITOR_CH video_channel)
 	Debug_Lib("\n\n\n\n");
 	int width = 0, height = 0;
 	char video_type = record_video_info(video_channel, &width, &height);
-#define VIDEO_TEMP_FILE_PATH "/mnt/tf/video.AVI"
+#define VIDEO_TEMP_FILE_PATH SD_BASE_PATH "/video.AVI"
 
 	if (video_channel == MON_CH_DOOR_1 && network_common_socket_eth_p_get(0, network_get_id_outdoor1(network_local_device_get()), 0) == curr_network_video_receive_eth_id_get())
 	{
@@ -182,7 +208,7 @@ bool record_video_start(char mode, char audio_from, MONITOR_CH video_channel)
 		printf("open mux video succee %s \n\r", VIDEO_TEMP_FILE_PATH);
 		return true;
 	}
-	return true;
+	return false;
 }
 
 bool check_record_video_stop_parameter(char audio_flag)
@@ -227,15 +253,12 @@ static bool check_record_picture_parameter(void)
 	return true;
 }
 
-static bool record_pictrue_file_path_get(char mode, MONITOR_CH video_channel, char *file_path)
+static int record_pictrue_file_path_get(char mode, MONITOR_CH video_channel,
+			  char *file_path, size_t capacity,
+			  media_record_snapshot *created)
 {
-
-	if (create_one_media_file(/* is_sdcard_insert()?  */ check_record_type_parameter(mode) /* :FILE_TYPE_FLASH_PHOTO */, video_channel, mode, PHOTO_TYPE, file_path) == false)
-	{
-		printf("Error getting file path \n\r");
-		return false;
-	}
-	return true;
+	return media_record_create(check_record_type_parameter(mode), video_channel,
+		mode, PHOTO_TYPE, file_path, capacity, created);
 }
 
 int flash_free_space(void)
@@ -266,12 +289,21 @@ bool record_pictrue_start(char mode, MONITOR_CH video_channel)
 	}
 
 	char file_path[64] = {0};
-	if (record_pictrue_file_path_get(mode, video_channel, file_path) == false)
+	media_record_snapshot created;
+	int result = record_pictrue_file_path_get(mode, video_channel, file_path,
+				sizeof(file_path), &created);
+	if (result && result != -EUCLEAN)
 	{
-
-		Debug_Lib("failed to create media file \n\r");
+		printf("failed to create photo record: %d\n", result);
 		return false;
 	}
-	Debug_Lib("%s============================>>%d \n\r", __func__, __LINE__);
-	return jpg_record(file_path, mode);
+	if (result) printf("photo record durability unconfirmed: %d\n", result);
+	bool queued = jpg_record_indexed(file_path, mode, &created);
+	if (!queued)
+	{
+		int cleanup = media_record_delete(&created);
+		if (cleanup) printf("photo record cleanup incomplete: %d\n", cleanup);
+	}
+	/* JPEG recording is asynchronous: a queued image need not exist yet. */
+	return queued;
 }

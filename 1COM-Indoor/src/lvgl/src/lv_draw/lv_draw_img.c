@@ -13,6 +13,9 @@
 #include "../lv_core/lv_refr.h"
 #include "../lv_misc/lv_mem.h"
 #include "../lv_misc/lv_math.h"
+#if PERF_TRACE_VERBOSE
+#include "../../../lv_drivers/monitor_button_draw_trace.h"
+#endif
 #if LV_USE_GPU_STM32_DMA2D
 #include "../lv_gpu/lv_gpu_stm32_dma2d.h"
 #elif LV_USE_GPU_NXP_PXP
@@ -49,6 +52,23 @@ static void draw_cleanup(lv_img_cache_entry_t *cache);
 /**********************
  *      MACROS
  **********************/
+#if PERF_TRACE_VERBOSE
+/* Time whole map or blend calls. Pixel processing stays inside the original loops. */
+#define IMAGE_DRAW_STAGE(trace, stage, call) do { \
+	perf_trace_stamp started; \
+	if (trace) started = perf_trace_now(); \
+	call; \
+	if (trace) { \
+		monitor_trace_add_duration(&(trace)->stage, started, perf_trace_now()); \
+		(trace)->stage##_n++; \
+	} \
+} while (0)
+/* lv_draw_map fetches its image scope once, including for row-batched blends. */
+#define IMAGE_BLEND_MAP(...) IMAGE_DRAW_STAGE(trace, blend, _lv_blend_map(__VA_ARGS__))
+#else
+#define IMAGE_DRAW_STAGE(trace, stage, call) call
+#define IMAGE_BLEND_MAP _lv_blend_map
+#endif
 
 /**********************
  *   GLOBAL FUNCTIONS
@@ -83,7 +103,14 @@ void lv_draw_img(const lv_area_t *coords, const lv_area_t *mask, const void *src
 		return;
 
 	lv_res_t res;
+#if PERF_TRACE_VERBOSE
+	struct monitor_image_scope scope;
+	monitor_button_image_begin(&scope, src);
+#endif
 	res = lv_img_draw_core(coords, mask, src, dsc);
+#if PERF_TRACE_VERBOSE
+	monitor_button_image_end(&scope, res == LV_RES_OK);
+#endif
 
 	if (res == LV_RES_INV)
 	{
@@ -260,7 +287,16 @@ LV_ATTRIBUTE_FAST_MEM static lv_res_t lv_img_draw_core(const lv_area_t *coords, 
 	if (draw_dsc->opa <= LV_OPA_MIN)
 		return LV_RES_OK;
 
+#if PERF_TRACE_VERBOSE
+	struct monitor_image_scope *scope = monitor_button_image_scope_current();
+	struct monitor_image_timing *trace = scope ? scope->timing : NULL;
+	perf_trace_stamp cache_start;
+	if (trace) cache_start = perf_trace_now();
+#endif
 	lv_img_cache_entry_t *cdsc = _lv_img_cache_open(src, draw_dsc->recolor);
+#if PERF_TRACE_VERBOSE
+	if (trace) monitor_trace_add_duration(&trace->cache, cache_start, perf_trace_now());
+#endif
 
 	if (cdsc == NULL)
 		return LV_RES_INV;
@@ -270,6 +306,9 @@ LV_ATTRIBUTE_FAST_MEM static lv_res_t lv_img_draw_core(const lv_area_t *coords, 
 
 	if (cdsc->dec_dsc.error_msg != NULL)
 	{
+#if PERF_TRACE_VERBOSE
+		if (scope) scope->decoder_error = true;
+#endif
 		LV_LOG_WARN("Image draw error");
 
 		show_error(coords, clip_area, cdsc->dec_dsc.error_msg);
@@ -303,7 +342,7 @@ LV_ATTRIBUTE_FAST_MEM static lv_res_t lv_img_draw_core(const lv_area_t *coords, 
 			return LV_RES_OK;
 		}
 
-		lv_draw_map(coords, &mask_com, cdsc->dec_dsc.img_data, draw_dsc, chroma_keyed, alpha_byte);
+		IMAGE_DRAW_STAGE(trace, map, lv_draw_map(coords, &mask_com, cdsc->dec_dsc.img_data, draw_dsc, chroma_keyed, alpha_byte));
 	}
 	/* The whole uncompressed image is not available. Try to read it line-by-line*/
 	else
@@ -347,7 +386,7 @@ LV_ATTRIBUTE_FAST_MEM static lv_res_t lv_img_draw_core(const lv_area_t *coords, 
 				return LV_RES_INV;
 			}
 
-			lv_draw_map(&line, &mask_line, buf, draw_dsc, chroma_keyed, alpha_byte);
+			IMAGE_DRAW_STAGE(trace, map, lv_draw_map(&line, &mask_line, buf, draw_dsc, chroma_keyed, alpha_byte));
 			line.y1++;
 			line.y2++;
 			y++;
@@ -373,6 +412,9 @@ LV_ATTRIBUTE_FAST_MEM static void lv_draw_map(const lv_area_t *map_area, const l
 					      const lv_draw_img_dsc_t *draw_dsc,
 					      bool chroma_key, bool alpha_byte)
 {
+#if PERF_TRACE_VERBOSE
+	struct monitor_image_timing *trace = monitor_button_image_current();
+#endif
 	/* Use the clip area as draw area*/
 	lv_area_t draw_area;
 	lv_area_copy(&draw_area, clip_area);
@@ -394,7 +436,7 @@ LV_ATTRIBUTE_FAST_MEM static void lv_draw_map(const lv_area_t *map_area, const l
 	if (other_mask_cnt == 0 && draw_dsc->angle == 0 && draw_dsc->zoom == LV_IMG_ZOOM_NONE &&
 	    chroma_key == false && alpha_byte == false && draw_dsc->recolor_opa == LV_OPA_TRANSP)
 	{
-		_lv_blend_map(clip_area, map_area, (lv_color_t *)map_p, NULL, LV_DRAW_MASK_RES_FULL_COVER, draw_dsc->opa,
+		IMAGE_BLEND_MAP(clip_area, map_area, (lv_color_t *)map_p, NULL, LV_DRAW_MASK_RES_FULL_COVER, draw_dsc->opa,
 			      draw_dsc->blend_mode);
 	}
 #if LV_USE_GPU_NXP_PXP
@@ -403,7 +445,7 @@ LV_ATTRIBUTE_FAST_MEM static void lv_draw_map(const lv_area_t *map_area, const l
 		 chroma_key == true && draw_dsc->recolor_opa == LV_OPA_TRANSP)
 	{ /* copy with color keying (+ alpha) */
 		lv_gpu_nxp_pxp_enable_color_key();
-		_lv_blend_map(clip_area, map_area, (lv_color_t *)map_p, NULL, LV_DRAW_MASK_RES_FULL_COVER, draw_dsc->opa,
+		IMAGE_BLEND_MAP(clip_area, map_area, (lv_color_t *)map_p, NULL, LV_DRAW_MASK_RES_FULL_COVER, draw_dsc->opa,
 			      draw_dsc->blend_mode);
 		lv_gpu_nxp_pxp_disable_color_key();
 	}
@@ -411,7 +453,7 @@ LV_ATTRIBUTE_FAST_MEM static void lv_draw_map(const lv_area_t *map_area, const l
 		 chroma_key == false && draw_dsc->recolor_opa != LV_OPA_TRANSP)
 	{ /* copy with recolor (+ alpha) */
 		lv_gpu_nxp_pxp_enable_recolor(draw_dsc->recolor, draw_dsc->recolor_opa);
-		_lv_blend_map(clip_area, map_area, (lv_color_t *)map_p, NULL, LV_DRAW_MASK_RES_FULL_COVER, draw_dsc->opa,
+		IMAGE_BLEND_MAP(clip_area, map_area, (lv_color_t *)map_p, NULL, LV_DRAW_MASK_RES_FULL_COVER, draw_dsc->opa,
 			      draw_dsc->blend_mode);
 		lv_gpu_nxp_pxp_disable_recolor();
 	}
@@ -499,7 +541,7 @@ LV_ATTRIBUTE_FAST_MEM static void lv_draw_map(const lv_area_t *map_area, const l
 				}
 				else
 				{
-					_lv_blend_map(clip_area, &blend_area, map2, mask_buf, LV_DRAW_MASK_RES_CHANGED, draw_dsc->opa, draw_dsc->blend_mode);
+					IMAGE_BLEND_MAP(clip_area, &blend_area, map2, mask_buf, LV_DRAW_MASK_RES_CHANGED, draw_dsc->opa, draw_dsc->blend_mode);
 
 					blend_area.y1 = blend_area.y2 + 1;
 					blend_area.y2 = blend_area.y1;
@@ -511,7 +553,7 @@ LV_ATTRIBUTE_FAST_MEM static void lv_draw_map(const lv_area_t *map_area, const l
 			if (blend_area.y1 != blend_area.y2)
 			{
 				blend_area.y2--;
-				_lv_blend_map(clip_area, &blend_area, map2, mask_buf, LV_DRAW_MASK_RES_CHANGED, draw_dsc->opa, draw_dsc->blend_mode);
+				IMAGE_BLEND_MAP(clip_area, &blend_area, map2, mask_buf, LV_DRAW_MASK_RES_CHANGED, draw_dsc->opa, draw_dsc->blend_mode);
 			}
 
 			_lv_mem_buf_release(mask_buf);
@@ -681,7 +723,7 @@ LV_ATTRIBUTE_FAST_MEM static void lv_draw_map(const lv_area_t *map_area, const l
 				else
 				{
 
-					_lv_blend_map(clip_area, &blend_area, map2, mask_buf, mask_res, draw_dsc->opa, draw_dsc->blend_mode);
+					IMAGE_BLEND_MAP(clip_area, &blend_area, map2, mask_buf, mask_res, draw_dsc->opa, draw_dsc->blend_mode);
 
 					blend_area.y1 = blend_area.y2 + 1;
 					blend_area.y2 = blend_area.y1;
@@ -704,7 +746,7 @@ LV_ATTRIBUTE_FAST_MEM static void lv_draw_map(const lv_area_t *map_area, const l
 			if (blend_area.y1 != blend_area.y2)
 			{
 				blend_area.y2--;
-				_lv_blend_map(clip_area, &blend_area, map2, mask_buf, mask_res, draw_dsc->opa, draw_dsc->blend_mode);
+				IMAGE_BLEND_MAP(clip_area, &blend_area, map2, mask_buf, mask_res, draw_dsc->opa, draw_dsc->blend_mode);
 			}
 
 			_lv_mem_buf_release(mask_buf);

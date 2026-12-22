@@ -18,6 +18,10 @@
 #include "../lv_draw/lv_draw.h"
 #include "../lv_font/lv_font_fmt_txt.h"
 #include <unistd.h>
+#if PERF_TRACE_VERBOSE
+#include "../../../include/api/monitor_exit_trace.h"
+#include "../../../lv_drivers/monitor_button_draw_trace.h"
+#endif
 //#include "../lv_gpu/lv_gpu_stm32_dma2d.h"
 
 #if LV_USE_PERF_MONITOR
@@ -51,6 +55,18 @@ static void lv_refr_vdb_flush(void);
  **********************/
 static uint32_t px_num;
 static lv_disp_t *disp_refr; /*Display being refreshed*/
+#if PERF_TRACE_VERBOSE
+static struct monitor_button_strip *button_strip;
+
+static inline lv_design_res_t call_design(lv_obj_t *obj, const lv_area_t *mask, lv_design_mode_t mode)
+{
+	if (button_strip)
+		return monitor_button_draw_design(button_strip, obj, mask, mode);
+	return obj->design_cb(obj, mask, mode);
+}
+#else
+#define call_design(obj, mask, mode) obj->design_cb(obj, mask, mode)
+#endif
 #if LV_USE_PERF_MONITOR
 static uint32_t fps_sum_cnt;
 static uint32_t fps_sum_all;
@@ -188,6 +204,9 @@ void _lv_refr_set_disp_refreshing(lv_disp_t *disp)
 
 void _lv_disp_refr_task(lv_task_t *task)
 {
+#if PERF_TRACE_VERBOSE
+	monitor_refresh_trace_task_entry(task->user_data);
+#endif
 	LV_LOG_TRACE("lv_refr_task: started");
 	// time_ms_printf(__func__,__LINE__);
 
@@ -208,9 +227,33 @@ void _lv_disp_refr_task(lv_task_t *task)
 		disp_refr->inv_p = 0;
 		return;
 	}
+#if PERF_TRACE_VERBOSE
+	if (disp_refr->inv_p)
+		monitor_frame_trace_render_start(&disp_refr->driver);
+	struct monitor_refresh_render *trace = monitor_refresh_render_sample();
+	perf_trace_stamp join_start, tail_start;
+	if (trace) {
+		trace->invalid = disp_refr->inv_p;
+		join_start = perf_trace_now();
+		if (trace->task_calls == 1)
+			trace->first[REFRESH_JOIN_BEGIN] = join_start;
+	}
+#endif
 	lv_refr_join_area();
+#if PERF_TRACE_VERBOSE
+	if (trace) {
+		perf_trace_stamp join_end = perf_trace_now();
+		monitor_trace_add_duration(&trace->join, join_start, join_end);
+		if (trace->task_calls == 1)
+			trace->first[REFRESH_JOIN_END] = join_end;
+	}
+#endif
 
 	lv_refr_areas();
+#if PERF_TRACE_VERBOSE
+	if (trace)
+		tail_start = perf_trace_now();
+#endif
 
 	/*If refresh happened ...*/
 	if (disp_refr->inv_p != 0)
@@ -350,6 +393,10 @@ void _lv_disp_refr_task(lv_task_t *task)
 #endif
 
 	LV_LOG_TRACE("lv_refr_task: ready");
+#if PERF_TRACE_VERBOSE
+	if (trace)
+		monitor_trace_add_duration(&trace->tail, tail_start, perf_trace_now());
+#endif
 }
 
 #if LV_USE_PERF_MONITOR
@@ -440,6 +487,9 @@ static void lv_refr_areas(void)
 				disp_refr->driver.buffer->last_area = 1;
 
 			disp_refr->driver.buffer->last_part = 0;
+#if PERF_TRACE_VERBOSE
+			monitor_refresh_trace_area(disp_refr, i);
+#endif
 			lv_refr_area(&disp_refr->inv_areas[i]);
 			px_num += lv_area_get_size(&disp_refr->inv_areas[i]);
 		}
@@ -553,6 +603,11 @@ static void lv_refr_area(const lv_area_t *area_p)
  */
 static void lv_refr_area_part(const lv_area_t *area_p)
 {
+#if PERF_TRACE_VERBOSE
+	struct monitor_refresh_render *before_wait = monitor_refresh_render_sample();
+	if (before_wait && before_wait->task_calls == 1 && !before_wait->strips)
+		before_wait->first[REFRESH_PART_ENTRY] = perf_trace_now();
+#endif
 	lv_disp_buf_t *vdb = lv_disp_get_buf(disp_refr);
 	/*In non double buffered mode, before rendering the next part wait until the previous image is
 	 * flushed*/
@@ -567,11 +622,22 @@ static void lv_refr_area_part(const lv_area_t *area_p)
 
 	lv_obj_t *top_act_scr = NULL;
 	lv_obj_t *top_prev_scr = NULL;
+#if PERF_TRACE_VERBOSE
+	struct monitor_refresh_render *trace = monitor_refresh_render_sample();
+	perf_trace_stamp draw_start;
+	if (trace)
+		draw_start = perf_trace_now();
+#endif
 
 	/*Get the new mask from the original area and the act. VDB
 	 It will be a part of 'area_p'*/
 	lv_area_t start_mask;
 	_lv_area_intersect(&start_mask, area_p, &vdb->area);
+#if PERF_TRACE_VERBOSE
+	struct monitor_button_strip strip;
+	struct monitor_button_strip *previous_strip = button_strip;
+	button_strip = trace && monitor_button_draw_strip_begin(&strip, disp_refr, &start_mask) ? &strip : NULL;
+#endif
 
 	/*Get the most top object which is not covered by others*/
 	top_act_scr = lv_refr_get_top_obj(&start_mask, lv_disp_get_scr_act(disp_refr));
@@ -631,6 +697,16 @@ static void lv_refr_area_part(const lv_area_t *area_p)
 	/*Also refresh top and sys layer unconditionally*/
 	lv_refr_obj_and_children(lv_disp_get_layer_top(disp_refr), &start_mask);
 	lv_refr_obj_and_children(lv_disp_get_layer_sys(disp_refr), &start_mask);
+#if PERF_TRACE_VERBOSE
+	if (trace) {
+		perf_trace_stamp draw_end = perf_trace_now();
+		monitor_trace_add_duration(&trace->draw, draw_start, draw_end);
+		monitor_refresh_trace_draw(trace, draw_start, draw_end);
+		monitor_button_draw_strip_end(&strip, draw_start, draw_end);
+		++trace->strips;
+	}
+	button_strip = previous_strip;
+#endif
 
 	/* In true double buffered mode flush only once when all areas were rendered.
 	 * In normal mode flush after every area */
@@ -653,7 +729,7 @@ static lv_obj_t *lv_refr_get_top_obj(const lv_area_t *area_p, lv_obj_t *obj)
 	/*If this object is fully cover the draw area check the children too */
 	if (_lv_area_is_in(area_p, &obj->coords, 0) && obj->hidden == 0)
 	{
-		lv_design_res_t design_res = obj->design_cb(obj, area_p, LV_DESIGN_COVER_CHK);
+		lv_design_res_t design_res = call_design(obj, area_p, LV_DESIGN_COVER_CHK);
 		if (design_res == LV_DESIGN_RES_MASKED)
 			return NULL;
 
@@ -728,7 +804,7 @@ static void lv_refr_obj_and_children(lv_obj_t *top_p, const lv_area_t *mask_p)
 		}
 		/*Call the post draw design function of the parents of the to object*/
 		if (par->design_cb)
-			par->design_cb(par, mask_p, LV_DESIGN_DRAW_POST);
+			call_design(par, mask_p, LV_DESIGN_DRAW_POST);
 		/*The new border will be there last parents,
 		 *so the 'younger' brothers of parent will be refreshed*/
 		border_p = par;
@@ -767,7 +843,7 @@ static void lv_refr_obj(lv_obj_t *obj, const lv_area_t *mask_ori_p)
 
 		/* Redraw the object */
 		if (obj->design_cb)
-			obj->design_cb(obj, &obj_ext_mask, LV_DESIGN_DRAW_MAIN);
+			call_design(obj, &obj_ext_mask, LV_DESIGN_DRAW_MAIN);
 
 #if MASK_AREA_DEBUG
 		static lv_color_t debug_color = LV_COLOR_RED;
@@ -815,7 +891,7 @@ static void lv_refr_obj(lv_obj_t *obj, const lv_area_t *mask_ori_p)
 		}
 		/* If all the children are redrawn make 'post draw' design */
 		if (obj->design_cb)
-			obj->design_cb(obj, &obj_ext_mask, LV_DESIGN_DRAW_POST);
+			call_design(obj, &obj_ext_mask, LV_DESIGN_DRAW_POST);
 	}
 }
 
@@ -1011,6 +1087,9 @@ static void lv_refr_vdb_rotate(lv_area_t *area, lv_color_t *color_p)
  */
 static void lv_refr_vdb_flush(void)
 {
+#if PERF_TRACE_VERBOSE
+	monitor_refresh_trace_vdb_entry();
+#endif
 	lv_disp_buf_t *vdb = lv_disp_get_buf(disp_refr);
 	lv_color_t *color_p = vdb->buf_act;
 

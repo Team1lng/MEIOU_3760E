@@ -1,0 +1,29 @@
+#!/bin/sh
+set -u
+SD=/mnt/tf
+PROC=/proc
+BB=/bin/busybox
+LAUNCH=/sbin/meiou-upgrade-launch
+directory=${1:-$SD}
+case "$directory" in "$SD"|"$SD/firmware") ;; *) echo "Invalid SD upgrade directory" >&2; exit 1 ;; esac
+"$BB" awk -v path="$SD" '$2 == path && $3 != "tmpfs" && $3 != "ramfs" { ok=1 }
+    END { exit !ok }' "$PROC/mounts" || exit 0
+count=0
+package=
+for candidate in "$directory"/SAT_ANYKAOS_* \
+                 "$directory"/SAT_3760E_[0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9]; do
+    [ -e "$candidate" ] || continue
+    [ -f "$candidate" ] && [ ! -L "$candidate" ] || { echo "Invalid update file" >&2; exit 1; }
+    count=$((count + 1))
+    package=$candidate
+done
+[ "$count" -le 1 ] || { echo "Multiple upgrade packages; refusing to choose" >&2; exit 1; }
+if [ "$count" = 0 ]; then
+    if [ "$directory" = "$SD/firmware" ]; then
+        for candidate in "$directory"/*.bin "$directory"/*.sqsh4 "$directory"/*.jffs2 "$directory"/*.dtb "$directory"/uImage; do
+            [ ! -e "$candidate" ] || { echo "Legacy loose images are unsupported; use a manifest package" >&2; exit 1; }
+        done
+    fi
+    exit 0
+fi
+exec "$LAUNCH" sd "$package"

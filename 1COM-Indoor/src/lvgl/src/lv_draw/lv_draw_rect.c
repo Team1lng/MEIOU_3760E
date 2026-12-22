@@ -7,6 +7,8 @@
  *      INCLUDES
  *********************/
 #include "lv_draw_rect.h"
+#include "lv_img_cache.h"
+#include "../../../lv_drivers/monitor_button_draw_trace.h"
 #include "lv_draw_blend.h"
 #include "lv_draw_mask.h"
 #include "../lv_misc/lv_math.h"
@@ -58,6 +60,10 @@ LV_ATTRIBUTE_FAST_MEM static inline lv_color_t grad_get(const lv_draw_rect_dsc_t
 /**********************
  *  STATIC VARIABLES
  **********************/
+#if LV_USE_PATTERN && LV_IMG_CACHE_DEF_SIZE
+static const void * cached_header_pattern;
+static bool (*cached_header_active)(void);
+#endif
 #if LV_USE_SHADOW && LV_SHADOW_CACHE_SIZE
     static uint8_t sh_cache[LV_SHADOW_CACHE_SIZE * LV_SHADOW_CACHE_SIZE];
     static int32_t sh_cache_size = -1;
@@ -71,6 +77,14 @@ LV_ATTRIBUTE_FAST_MEM static inline lv_color_t grad_get(const lv_draw_rect_dsc_t
 /**********************
  *   GLOBAL FUNCTIONS
  **********************/
+
+#if LV_USE_PATTERN && LV_IMG_CACHE_DEF_SIZE
+void _lv_draw_rect_set_cached_pattern(const void * src, bool (*is_active)(void))
+{
+    cached_header_pattern = src;
+    cached_header_active = is_active;
+}
+#endif
 
 LV_ATTRIBUTE_FAST_MEM void lv_draw_rect_dsc_init(lv_draw_rect_dsc_t * dsc)
 {
@@ -101,27 +115,37 @@ LV_ATTRIBUTE_FAST_MEM void lv_draw_rect_dsc_init(lv_draw_rect_dsc_t * dsc)
  */
 void lv_draw_rect(const lv_area_t * coords, const lv_area_t * clip, const lv_draw_rect_dsc_t * dsc)
 {
+#if PERF_TRACE_VERBOSE
+    struct monitor_main_draw *trace = monitor_button_main_lookup(dsc, BUTTON_RECT_OTHER);
+#endif
     if(lv_area_get_height(coords) < 1 || lv_area_get_width(coords) < 1) return;
 
 #if LV_USE_SHADOW
+    MONITOR_BUTTON_PHASE(trace, BUTTON_SHADOW);
     draw_shadow(coords, clip, dsc);
 #endif
+    MONITOR_BUTTON_PHASE(trace, BUTTON_BACKGROUND);
     draw_bg(coords, clip, dsc);
 
 #if LV_USE_PATTERN
+    MONITOR_BUTTON_PHASE(trace, BUTTON_PATTERN_PREPARE);
     draw_pattern(coords, clip, dsc);
 #endif
 
+    MONITOR_BUTTON_PHASE(trace, BUTTON_BORDER);
     draw_border(coords, clip, dsc);
 
 #if LV_USE_VALUE_STR
+    MONITOR_BUTTON_PHASE(trace, BUTTON_VALUE);
     draw_value_str(coords, clip, dsc);
 #endif
 
 #if LV_USE_OUTLINE
+    MONITOR_BUTTON_PHASE(trace, BUTTON_OUTLINE);
     draw_outline(coords, clip, dsc);
 #endif
 
+    MONITOR_BUTTON_PHASE(trace, BUTTON_RECT_OTHER);
     LV_ASSERT_MEM_INTEGRITY();
 }
 
@@ -1201,6 +1225,9 @@ static void draw_pattern(const lv_area_t * coords, const lv_area_t * clip, const
     if(dsc->pattern_image == NULL) return;
     if(dsc->pattern_opa <= LV_OPA_MIN) return;
 
+#if PERF_TRACE_VERBOSE
+    struct monitor_main_draw *trace = monitor_button_main_lookup(dsc, BUTTON_PATTERN_PREPARE);
+#endif
     lv_img_src_t src_type = lv_img_src_get_type(dsc->pattern_image);
 
     lv_draw_img_dsc_t img_dsc;
@@ -1212,10 +1239,29 @@ static void draw_pattern(const lv_area_t * coords, const lv_area_t * clip, const
     if(src_type == LV_IMG_SRC_FILE || src_type == LV_IMG_SRC_VARIABLE)
 	{
         lv_img_header_t header;
-        lv_res_t res = lv_img_decoder_get_info(dsc->pattern_image, &header);
-        if(res != LV_RES_OK) {
-            LV_LOG_WARN("draw_img: can't get image info");
-            return;
+        bool reused = false;
+#if LV_IMG_CACHE_DEF_SIZE
+        if(dsc->pattern_image == cached_header_pattern) {
+            MONITOR_BUTTON_PHASE(trace, BUTTON_PATTERN_LOOKUP);
+            reused = cached_header_active && cached_header_active() &&
+                     _lv_img_cache_peek_rom_header(dsc->pattern_image, dsc->pattern_recolor, &header);
+#if PERF_TRACE_VERBOSE
+            if(trace) monitor_button_pattern_cache_result(trace, dsc->pattern_image, reused);
+#endif
+        }
+#endif
+        if(!reused) {
+            lv_res_t res;
+#if PERF_TRACE_VERBOSE
+            if(trace)
+                res = monitor_button_pattern_info(trace, dsc->pattern_image, &header);
+            else
+#endif
+                res = lv_img_decoder_get_info(dsc->pattern_image, &header);
+            if(res != LV_RES_OK) {
+                LV_LOG_WARN("draw_img: can't get image info");
+                return;
+            }
         }
 
         img_w = header.w;
@@ -1242,6 +1288,7 @@ static void draw_pattern(const lv_area_t * coords, const lv_area_t * clip, const
     else {
         /*Trigger the error handler of image drawer*/
         LV_LOG_WARN("lv_img_design: image source type is unknown");
+        MONITOR_BUTTON_PHASE(trace, BUTTON_PATTERN_PAINT);
         lv_draw_img(coords, clip, NULL, NULL);
         return;
     }
@@ -1262,6 +1309,8 @@ static void draw_pattern(const lv_area_t * coords, const lv_area_t * clip, const
 
         coords_tmp.y1 = coords->y1 - ofs_y;
         coords_tmp.y2 = coords_tmp.y1 + img_h - 1;
+        /* Time the whole tiled paint as one interval, including tile traversal. */
+        MONITOR_BUTTON_PHASE(trace, BUTTON_PATTERN_PAINT);
         for(; coords_tmp.y1 <= coords->y2; coords_tmp.y1 += img_h, coords_tmp.y2 += img_h) {
             coords_tmp.x1 = coords->x1 - ofs_x;
             coords_tmp.x2 = coords_tmp.x1 + img_w - 1;
@@ -1270,6 +1319,7 @@ static void draw_pattern(const lv_area_t * coords, const lv_area_t * clip, const
                 else lv_draw_img(&coords_tmp, clip, dsc->pattern_image, &img_dsc);
             }
         }
+        MONITOR_BUTTON_PHASE(trace, BUTTON_PATTERN_CLEANUP);
         lv_draw_mask_remove_id(radius_mask_id);
     }
     else {
@@ -1317,11 +1367,13 @@ static void draw_pattern(const lv_area_t * coords, const lv_area_t * clip, const
 			radius_mask_id = lv_draw_mask_add(&radius_mask_param, NULL);
 		}
 
+		MONITOR_BUTTON_PHASE(trace, BUTTON_PATTERN_PAINT);
 		if (src_type == LV_IMG_SRC_SYMBOL)
 			lv_draw_label(&coords_tmp, clip, &label_dsc, dsc->pattern_image, NULL);
 		else
 			lv_draw_img(&coords_tmp, clip, dsc->pattern_image, &img_dsc);
 
+		MONITOR_BUTTON_PHASE(trace, BUTTON_PATTERN_CLEANUP);
 		lv_draw_mask_remove_id(radius_mask_id);
     }
 }

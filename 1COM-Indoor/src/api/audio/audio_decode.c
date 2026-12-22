@@ -11,6 +11,7 @@
 #include"ak_mem.h"
 #include <unistd.h>
 #include <fcntl.h>
+#include <stdatomic.h>
 #define AUDIO_DECODE_QUEUE_MAX 8
 
 bool audio_output_buffer_get(int *total, int *remain);
@@ -68,9 +69,14 @@ static void audio_decode_queue_node_del(audio_decode_queue *node)
 	}
 }
 
-static bool audio_decode_task_run = false;
-static bool audio_decode_thread_run = false;
+static atomic_bool audio_decode_task_run = false;
+static atomic_bool audio_decode_thread_run = false;
 static bool audio_decode_ready = false;
+
+bool audio_decode_is_running(void)
+{
+	return audio_decode_thread_run;
+}
 
 void audio_decode_device_open(int vol,bool force)
 {
@@ -244,7 +250,12 @@ bool audio_decode_open(int vol)
 	ak_pthread_t thread_id;
 
 	audio_decode_device_open(vol,false);
-	ak_thread_create(&thread_id, audio_decode_task, (void *)vol, ANYKA_THREAD_NORMAL_STACK_SIZE, -1);
+	audio_decode_thread_run = true;
+	if (ak_thread_create(&thread_id, audio_decode_task, (void *)vol, ANYKA_THREAD_NORMAL_STACK_SIZE, -1) != 0) {
+		audio_decode_thread_run = false;
+		audio_decode_task_run = false;
+		return false;
+	}
 	ak_thread_detach(thread_id);
 	return true;
 }
@@ -284,7 +295,7 @@ bool audio_decode_stop(void)
 	{
 		return false;
 	}
-	audio_decode_ready = true;
+	audio_decode_ready = false;
 	return true;
 }
 bool audio_decode_close(void)

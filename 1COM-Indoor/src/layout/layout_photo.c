@@ -1,35 +1,45 @@
 #include "layout_define.h"
+#include <errno.h>
 
-extern int record_index_get(void);
-extern void record_index_set(int index);
-extern media_type record_file_type_get(void);
-extern const char *cur_record_path_get(void);
 extern int record_total_get(void);
+extern int record_selected_get(media_record_snapshot *out);
+extern int record_selected_path(char *path, size_t capacity, media_record_snapshot *out);
+extern int record_selected_step(int delta, media_record_snapshot *out);
+extern int record_selected_mark_read(void);
+extern void record_selection_error(int result);
+extern void record_prompt_show(enum btn_string_id message, bool return_to_list);
+extern void record_prompt_clear(void);
 
 static void photo_back_btn_up(lv_obj_t *obj);
-static void media_photo_info_label_display(void);
+static bool media_photo_info_label_display(void);
 // static void media_photo_lock_img_display(bool en);
 
-static void media_photo_display(void)
+static bool media_photo_display(void)
 {
-	int select = record_index_get();
-	int total = record_total_get();
-	media_info *info = media_info_get(record_file_type_get(), total - select - 1);
-	char file_path[64] = {0};
-
-	strcpy(file_path, cur_record_path_get());
-	strcat(file_path, info->file_name);
-	Debug("==>>>%s\n\n\n\n\n", file_path);
+	media_record_snapshot selected;
+	char file_path[MEDIA_PATH_MAX];
+	int result = record_selected_path(file_path, sizeof(file_path), &selected);
+	if (result || selected.info.file_type != PHOTO_TYPE)
+	{
+		record_selection_error(result ? result : -ENOTSUP);
+		return false;
+	}
 	if (media_thumb_load(0, 0, 1024, 600, file_path) == false)
 	{
-		// media_file_delete(record_file_type_get(),total - select - 1);
-		prompt_window_create(text_str(STR_FILE_CORRUPTED), photo_back_btn_up);
-		return;
+		record_prompt_show(STR_FILE_CORRUPTED, true);
+		return false;
 	}
 
-	media_file_new_clear(info->type, total - select - 1);
-
-	// media_photo_lock_img_display(info->is_lock);
+	result = record_selected_mark_read();
+	if (result == -ESTALE || result == -ENODEV)
+	{
+		record_selection_error(result);
+		return false;
+	}
+	/* Read-only media stay viewable; a failed write does not clear unread. */
+	if (result && result != -EROFS)
+		record_prompt_show(STR_FILE_RW_ERROR, false);
+	return true;
 }
 
 static void media_photo_btn_state_set(lv_obj_t *obj, lv_state_t state)
@@ -199,28 +209,30 @@ static void media_photo_left_btn_down(lv_obj_t *obj)
 	media_photo_btn_state_set(obj, LV_STATE_PRESSED);
 }
 
+static void media_photo_step(int delta)
+{
+	media_record_snapshot selected;
+	int result = record_selected_step(delta, &selected);
+	if (result)
+	{
+		record_selection_error(result);
+		return;
+	}
+	if (selected.info.file_type == PHOTO_TYPE)
+	{
+		if (media_photo_display())
+			media_photo_info_label_display();
+	}
+	else if (selected.info.file_type == VIDEO_TYPE)
+		goto_layout(pLAYOUT(video));
+	else
+		record_selection_error(-ENOTSUP);
+}
+
 static void media_photo_left_btn_up(lv_obj_t *obj)
 {
 	media_photo_btn_state_set(obj, LV_STATE_DEFAULT);
-
-	int select_index = record_index_get();
-	int media_total = record_total_get();
-	select_index -= 1;
-	if (select_index < 0)
-	{
-		select_index = media_total - 1;
-	}
-	record_index_set(select_index);
-	media_info *info = media_info_get(record_file_type_get(), media_total - select_index - 1);
-	if (info->file_type == PHOTO_TYPE)
-	{
-		media_photo_info_label_display();
-		media_photo_display();
-	}
-	else if (info->file_type == VIDEO_TYPE)
-	{
-		goto_layout(pLAYOUT(video));
-	}
+	media_photo_step(1); /* Left is newer in the displayed reverse order. */
 }
 
 static void media_photo_left_btn_create(void)
@@ -244,25 +256,7 @@ static void media_photo_right_btn_down(lv_obj_t *obj)
 static void media_photo_right_btn_up(lv_obj_t *obj)
 {
 	media_photo_btn_state_set(obj, LV_STATE_DEFAULT);
-
-	int select_index = record_index_get();
-	int media_total = record_total_get();
-	select_index += 1;
-	if (select_index == (media_total))
-	{
-		select_index = 0;
-	}
-	record_index_set(select_index);
-	media_info *info = media_info_get(record_file_type_get(), media_total - select_index - 1);
-	if (info->file_type == PHOTO_TYPE)
-	{
-		media_photo_info_label_display();
-		media_photo_display();
-	}
-	else if (info->file_type == VIDEO_TYPE)
-	{
-		goto_layout(pLAYOUT(video));
-	}
+	media_photo_step(-1);
 }
 
 static void media_photo_right_btn_create(void)
@@ -278,14 +272,19 @@ static void media_photo_right_btn_create(void)
 	media_photo_btn_create(944, 260, 80, 80, &btn_data, &info, false);
 }
 
-static void media_photo_info_label_display(void)
+static bool media_photo_info_label_display(void)
 {
 	lv_obj_t *parent = lv_obj_get_child_form_id(lv_scr_act(), 0);
 	if (parent != NULL)
 	{
-		int select = record_index_get();
-		int total = record_total_get();
-		media_info *info = media_info_get(record_file_type_get(), total - select - 1);
+		media_record_snapshot selected;
+		int result = record_selected_get(&selected);
+		if (result)
+		{
+			record_selection_error(result);
+			return false;
+		}
+		const media_info *info = &selected.info;
 
 		lv_obj_t *label_channel = lv_obj_get_child_form_id(parent, 0);
 		if (label_channel != NULL)
@@ -298,26 +297,20 @@ static void media_photo_info_label_display(void)
 		lv_obj_t *label_time = lv_obj_get_child_form_id(parent, 1);
 		if (label_time != NULL)
 		{
-			char str[128] = {"0"};
-			strncpy(&str[0], &info->file_name[0], 4);
-			str[4] = '-';
-			strncat(&str[5], &info->file_name[4], 2);
-			str[7] = '-';
-			strncat(&str[8], &info->file_name[6], 2);
-			str[10] = ' ';
-			str[11] = ' ';
-
-			strncat(&str[12], &info->file_name[9], 2);
-			str[14] = ':';
-			strncat(&str[15], &info->file_name[11], 2);
-			str[17] = ':';
-			strncat(&str[18], &info->file_name[13], 2);
+			char str[128];
+			if (strlen(info->file_name) >= 15)
+				snprintf(str, sizeof(str), "%.4s-%.2s-%.2s  %.2s:%.2s:%.2s", info->file_name,
+					info->file_name + 4, info->file_name + 6, info->file_name + 9,
+					info->file_name + 11, info->file_name + 13);
+			else
+				snprintf(str, sizeof(str), "%s", info->file_name);
 			lv_label_set_text(label_time, str);
 		}
 	}
+	return true;
 }
 
-static void media_photo_info_label_create(void)
+static bool media_photo_info_label_create(void)
 {
 	lv_obj_t *obj = lv_cont_create(lv_scr_act(), NULL);
 	lv_obj_set_id(obj, 0);
@@ -328,10 +321,12 @@ static void media_photo_info_label_create(void)
 	lv_obj_set_id(label_channel, 0);
 	lv_obj_t *label_time = lv_label_create(obj, NULL);
 	lv_obj_set_id(label_time, 1);
-	media_photo_info_label_display();
+	if (!media_photo_info_label_display())
+		return false;
 
 	lv_obj_align(label_channel, obj, LV_ALIGN_IN_TOP_LEFT, 0, 0);
 	lv_obj_align(label_time, obj, LV_ALIGN_IN_BOTTOM_LEFT, 0, 0);
+	return true;
 }
 
 // static void media_photo_lock_img_display(bool en)
@@ -376,21 +371,23 @@ static void LAYOUT_ENETER_FUNC(photo)
 
 	// media_photo_delete_btn_create();
 
+	sdcard_event_register(file_list_sdcard_callback);
+	if (!media_photo_display())
+		return;
+
 	media_photo_left_btn_create();
 
 	media_photo_right_btn_create();
 
-	media_photo_info_label_create();
-
-	media_photo_display();
+	if (!media_photo_info_label_create())
+		return;
 
 	home_back_btn_create(photo_back_btn_up, NULL);
-
-	sdcard_event_register(file_list_sdcard_callback);
 }
 
 static void LAYOUT_QUIT_FUNC(photo)
 {
+	record_prompt_clear();
 	if ((layout *)target_layout != &layout_file_list && (layout *)target_layout != &layout_video)
 	{
 		video_play_stop();

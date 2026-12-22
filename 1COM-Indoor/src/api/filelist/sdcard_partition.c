@@ -1,9 +1,11 @@
 #include <stdbool.h>
+#include <fcntl.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <unistd.h>
 #include <string.h>
+#include "file_api.h"
 
 #define Debug (printf("\n\033[0;32;40m[***%s***]:%u\033[0m \t", __PRETTY_FUNCTION__, __LINE__), printf)
 
@@ -12,7 +14,9 @@
 #define SDMMC_PART_TUYA_NAME "mmcblk0p2"
 
 #define SD_TUYA_PATH "/mnt/tuya"
+#ifndef SD_BASE_PATH
 #define SD_BASE_PATH "/mnt/tf"
+#endif
 #define SDMMC_DEVICE_PATH "/dev"
 
 static uint64_t block0_sector = 0, p1_sector = 0, p2_sector = 0, sector_size = 0, other_sector = 0;
@@ -125,6 +129,54 @@ bool _sdcard_info_check_valid(void)
 	return true;
 }
 
+/* FAT32 fields are little endian and are not naturally aligned on ARM. */
+static uint32_t sd_le16(const uint8_t *p)
+{
+	return p[0] | ((uint32_t)p[1] << 8);
+}
+
+static uint32_t sd_le32(const uint8_t *p)
+{
+	return sd_le16(p) | (sd_le16(p + 2) << 16);
+}
+
+/* Read just the BPB and FSInfo sector before mounting. A lost write can
+ * leave an old free count on removable media. In particular, never start
+ * near the 500/600 MiB recording cleanup thresholds on a cached count.
+ * VFAT still validates the filesystem and provides the actual statfs API. */
+static bool sd_fsinfo_has_headroom(int fd)
+{
+	uint8_t sector[512];
+	if (pread(fd, sector, sizeof(sector), 0) != sizeof(sector) ||
+	    sd_le16(sector + 510) != 0xaa55 || sd_le16(sector + 17) || sd_le16(sector + 22))
+		return false;
+
+	uint32_t bytes = sd_le16(sector + 11), per_cluster = sector[13];
+	uint32_t reserved = sd_le16(sector + 14), info = sd_le16(sector + 48);
+	uint32_t sectors = sd_le32(sector + 32), fat_size = sd_le32(sector + 36);
+	uint64_t overhead = reserved + (uint64_t)sector[16] * fat_size;
+	if (bytes < 512 || bytes > 4096 || (bytes & (bytes - 1)) ||
+	    !per_cluster || (per_cluster & (per_cluster - 1)) ||
+	    !info || info >= reserved || !sector[16] || !fat_size || overhead >= sectors)
+		return false;
+
+	if (pread(fd, sector, sizeof(sector), (off_t)info * bytes) != sizeof(sector) ||
+	    sd_le32(sector) != 0x41615252 || sd_le32(sector + 484) != 0x61417272)
+		return false;
+	uint32_t free_clusters = sd_le32(sector + 488);
+	return free_clusters != UINT32_MAX && free_clusters <= (sectors - overhead) / per_cluster &&
+	       (uint64_t)free_clusters * per_cluster * bytes > 600ULL * 1024 * 1024;
+}
+
+bool sdcard_can_usefree(const char *device)
+{
+	int fd = open(device, O_RDONLY | O_CLOEXEC);
+	if (fd < 0) return false;
+	bool usable = sd_fsinfo_has_headroom(fd);
+	close(fd);
+	return usable;
+}
+
 /*************************************************************************
  * @brief  卸载/mnt 路径
  * @date   2023-03-20 16:21
@@ -135,6 +187,7 @@ bool _sdcard_info_check_valid(void)
  **************************************************************************/
 bool _umount_mnt(void)
 {
+	media_record_prepare_unmount();
 #if 1
 	/* 卸载路径 */
 
@@ -145,14 +198,17 @@ bool _umount_mnt(void)
 	{
 		while ((pdirent = readdir(d_info)) != NULL)
 		{
-			if ((strcmp(pdirent->d_name, ".") == 0) || (strcmp(pdirent->d_name, "..") == 0) || (strcmp(pdirent->d_name, "nfs") == 0))
+			/* Only detach the SD partitions. /mnt can also contain NFS mounts. */
+			if (strcmp(pdirent->d_name, "tf") && strcmp(pdirent->d_name, "tf0") &&
+			    strcmp(pdirent->d_name, "tf2"))
 				continue;
 
 			if ((pdirent->d_type & DT_DIR))
 			{
 
-				char buf[24] = {0};
-				sprintf(buf, "umount -l /mnt/%s", pdirent->d_name);
+				char buf[320] = {0};
+				int length = snprintf(buf, sizeof(buf), "umount -l /mnt/%s", pdirent->d_name);
+				if (length < 0 || length >= (int)sizeof(buf)) continue;
 				Debug("%s\n", buf);
 				system(buf);
 				// system("mount");
@@ -160,7 +216,7 @@ bool _umount_mnt(void)
 		}
 	}
 
-	closedir(d_info);
+	if (d_info) closedir(d_info);
 #else
 	system("umount " SD_BASE_PATH);
 	system("umount " SD_TUYA_PATH);
@@ -180,6 +236,7 @@ bool _umount_mnt(void)
  **************************************************************************/
 bool _sdcard_format(int type)
 {
+	media_record_prepare_unmount();
 	system("sync");
 	if (type == 0)
 	{
@@ -388,6 +445,7 @@ static bool _mmc_reload(void)
  **************************************************************************/
 bool _sd_card_repartition_main(void)
 {
+	media_record_prepare_unmount();
 	if (access(SDMMC_DEVICE_PATH "/" SDMMC_DEVICE_NAME, F_OK) != 0)
 	{
 		Debug("%s not exists\n", SDMMC_DEVICE_NAME);

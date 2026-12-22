@@ -51,6 +51,11 @@ typedef struct {
  */
 lv_img_cache_entry_t * _lv_img_cache_open(const void * src, lv_color_t color);
 
+#if LV_USE_PATTERN && LV_IMG_CACHE_DEF_SIZE
+/** Copy a live ROM PNG entry's decoded header. Does not open or age entries. */
+bool _lv_img_cache_peek_rom_header(const void * src, lv_color_t color, lv_img_header_t * header);
+#endif
+
 /**
  * Set the number of images to be cached.
  * More cached images mean more opened image at same time which might mean more memory usage.

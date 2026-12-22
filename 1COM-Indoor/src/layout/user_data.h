@@ -246,6 +246,7 @@ typedef struct
 
 bool user_data_save(void);
 bool user_data_init(void);
+void wifi_recover(bool mqtt_offline);
 void ring_init(void);
 
 user_data_info *user_data_get(void);

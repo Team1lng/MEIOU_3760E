@@ -1,6 +1,8 @@
 #ifndef LEO_FILE_LIST_H
 #define LEO_FILE_LIST_H
 #include "stdbool.h"
+#include <stdint.h>
+#include <stddef.h>
 
 #define MEDIA_PATH_MAX 128
 
@@ -18,6 +20,11 @@
 #define SD_BASE_PATH0 "/mnt/tf0"
 #define SD_BASE_PATH "/mnt/tf"
 #define SD_BASE_PATH2 "/mnt/tf2"
+#ifdef SDCARD_PARTITION
+#define TUYA_SD_PATH SD_BASE_PATH2
+#else
+#define TUYA_SD_PATH SD_BASE_PATH
+#endif
 
 #define SD_MIXED_PATH  SD_BASE_PATH"/media/"
 #define SD_PHOTO_PATH  SD_BASE_PATH"/photo/"
@@ -98,10 +105,55 @@ typedef struct
     record_file_type file_type;
 }media_info;
 
+/* Runtime copy only: never serialize this snapshot into .config. */
+typedef struct
+{
+    media_info info;
+    uint64_t epoch;
+    uint64_t revision;
+    int index;
+}media_record_snapshot;
+
+/* Four recording categories: all data are caller-owned copies. Negative errno
+ * distinguishes unavailable, stale and I/O errors from an empty list.
+ * Pages are newest first; step delta uses the oldest-first disk index order.
+ */
+int media_record_count(media_type type, int new_only);
+int media_record_read(media_type type, int index, media_record_snapshot *out);
+int media_record_page(media_type type, int newest_offset, int capacity,
+                      media_record_snapshot *out, int *total);
+int media_record_validate(const media_record_snapshot *snapshot,
+                          media_record_snapshot *out);
+int media_record_step_wrap(const media_record_snapshot *snapshot, int delta,
+                           media_record_snapshot *out);
+int media_record_mark_read(const media_record_snapshot *snapshot,
+                           media_record_snapshot *updated);
+int media_record_delete(const media_record_snapshot *snapshot);
+/* 0 or -EUCLEAN means THIS creation appended and filled created/path. On
+ * -EUCLEAN finalize the media, but report unconfirmed durability; further index
+ * writes fail until reload. All other errors leave created invalid. */
+int media_record_create(media_type type, char ch, char mode,
+                        record_file_type file_type, char *path,
+                        size_t path_capacity, media_record_snapshot *created);
+/* Safe before normal initialization; never acquires the outer mount/UI lock.
+ * Reload requires a confirmed local mount, not merely an existing directory. */
+void media_record_prepare_unmount(void);
+int media_record_reload_ready(void);
+
 void media_file_list_init(void);
 void forced_scan_media_file(media_type type);
+/* Physical presence includes cards being probed and cards needing format. */
 bool is_sdcard_insert(void);
+bool sdcard_is_scanning(void);
+/* The start timestamp is published only for a completed insertion. */
+uint32_t sdcard_insert_start_ms(void);
+bool sdcard_can_usefree(const char *device);
+bool media_record_local_ready(void);
+bool tuya_sd_storage_ready(void);
+/* Legacy caller must provide MEDIA_PATH_MAX bytes; new recording callers use
+ * media_record_create with their actual buffer capacity. */
 bool create_one_media_file(media_type type,char ch,char mode, record_file_type file_type,char* file);
+/* Small categories only; recording categories return NULL. */
 media_info* media_info_get(media_type type,int index);
 int media_file_total_get(media_type type,char is_new);
 int media_file_new_clear(media_type type,int index);
@@ -109,6 +161,7 @@ int media_file_delete(media_type type,int index);
 int media_bad_path_check(const char* file,char mode);
 bool Media_bad_path_check(const char* file,int index);
 
+/* Accept valid requests while idle; additional requests while busy are ignored. */
 void start_format_sd_card(int type);
 /* @return: true: formatting false:finish or stop*/
 bool format_sd_card_status(void);
@@ -120,6 +173,8 @@ bool copy_flash_photo_to_sd_status(void);
 void start_delete_media(enum delete_flag item);
 /* @return: >0: delete false:finish or stop*/
 int delete_media_status(void);
+/* Last completed deletion result: 0 or negative errno. Busy stays nonnegative. */
+int delete_media_result(void);
 
 
 int media_file_lock_set(media_type type, int index,bool en);

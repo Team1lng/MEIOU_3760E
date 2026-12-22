@@ -448,7 +448,7 @@ static void process_boot_delay(void)
 }
 #endif /* CONFIG_BOOTDELAY */
 
-void main_loop(void)
+void main_loop_with_autoboot(int autoboot)
 {
 #ifndef CONFIG_SYS_HUSH_PARSER // CONFIG_SYS_HUSH_PARSER =n
 	static char lastcommand[CONFIG_SYS_CBSIZE] = {
@@ -490,6 +490,13 @@ void main_loop(void)
 	hush_init_var();
 #endif
 
+	if (!autoboot) {
+#ifdef CONFIG_BOOT_RETRY_TIME
+		retry_time = -1;
+#endif
+		goto interactive;
+	}
+
 #ifdef CONFIG_PREBOOT // CONFIG_PREBOOT=n
 	p = getenv("preboot");
 	if (p != NULL)
@@ -514,6 +521,7 @@ void main_loop(void)
 	process_boot_delay();
 #endif
 
+interactive:
 	/*
 	 * Main Loop for Monitor Command Processing
 	 */
@@ -568,6 +576,11 @@ void main_loop(void)
 		}
 	}
 #endif /*CONFIG_SYS_HUSH_PARSER*/
+}
+
+void main_loop(void)
+{
+	main_loop_with_autoboot(1);
 }
 
 #ifdef CONFIG_BOOT_RETRY_TIME
